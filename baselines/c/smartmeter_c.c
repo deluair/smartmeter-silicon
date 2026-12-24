@@ -107,6 +107,48 @@ static inline uint64_t splitmix64_next(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
+static inline __attribute__((always_inline)) double scalar_estrin_log(double x) {
+    uint64_t xi;
+    memcpy(&xi, &x, sizeof(xi));
+    int64_t sub_adj = 0;
+    if ((xi & 0x7FF0000000000000ULL) == 0ULL) {
+        x *= 18014398509481984.0; /* 2^54 branchless/safe subnormal scaling */
+        memcpy(&xi, &x, sizeof(xi));
+        sub_adj = 54;
+    }
+    int64_t e = (int64_t)(xi >> 52) - 1023 - sub_adj;
+    uint64_t mi = (xi & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m;
+    memcpy(&m, &mi, sizeof(m));
+    if (m > 1.41421356237309504880) {
+        m *= 0.5;
+        e += 1;
+    }
+    double u = (m - 1.0) / (m + 1.0);
+    double u2 = u * u;
+    double u4 = u2 * u2;
+    double u8 = u4 * u4;
+
+    double p0 = fma(1.0 / 3.0, u2, 1.0);
+    double p1 = fma(1.0 / 7.0, u2, 1.0 / 5.0);
+    double p2 = fma(1.0 / 11.0, u2, 1.0 / 9.0);
+    double p3 = fma(1.0 / 15.0, u2, 1.0 / 13.0);
+
+    double q0 = fma(p1, u4, p0);
+    double q1 = fma(p3, u4, p2);
+    q1 = fma(1.0 / 17.0, u8, q1);
+    double p = fma(q1, u8, q0);
+
+    return fma((double)e, 0.69314718055994530942, (u + u) * p);
+}
+
+static void pretouch_pages(void *ptr, size_t nbytes) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t off = 0; off < nbytes; off += 4096) {
+        p[off] = 0;
+    }
+}
+
 static int invert_5x5(const double A[25], double inv[25]) {
     double M[5][10];
     for (int i = 0; i < 5; i++) {
@@ -203,7 +245,7 @@ int main(int argc, char **argv) {
         }
         got += (size_t)n;
     }
-    close(in_fd);
+    /* Keep in_fd open until AFTER output fstat alias check + write + close(out_fd)! */
 
     SmtrHeader hdr;
     memcpy(&hdr, raw, sizeof(hdr));
@@ -337,15 +379,44 @@ int main(int argc, char **argv) {
     double *s0_buf = (double *)calloc(8ULL * 5ULL * G, sizeof(double));
     double *a_wcb = (double *)calloc(10ULL * G, sizeof(double));
     double *u_wcb = (double *)calloc(10ULL * 5ULL * G, sizeof(double));
+    double *sum_Q_i = (double *)calloc(5ULL * G, sizeof(double));
 
     if (!y_log || !Z_t || !n_i || !inv_n || !diff_cnt || !diff_tou || !m_t || !inv_m ||
         !S_i || !R_t || !R_y_log || !R_y_kwh || !a || !b || !diff_t || !Pb || !A_b ||
         !b_y_soa || !Q_g || !P_Q || !P_QQ || !G_all || !h_log_all || !h_kwh_all ||
         !xx_p_all || !xy_log_p_all || !xy_kwh_p_all || !diurnal_xx || !diurnal_xy_log ||
-        !diurnal_xy_kwh || !w_buf || !s0_buf || !a_wcb || !u_wcb) {
+        !diurnal_xy_kwh || !w_buf || !s0_buf || !a_wcb || !u_wcb || !sum_Q_i) {
+        close(in_fd);
         free(raw);
         return 6;
     }
+
+    /* Pre-touch scratch & output pages symmetrically outside the timed compute region */
+    pretouch_pages(y_log, sizeof(double) * (N + 2));
+    pretouch_pages(Z_t, sizeof(double) * 6ULL * T_s);
+    pretouch_pages(S_i, sizeof(double) * 8ULL * G);
+    pretouch_pages(R_t, sizeof(double) * 8ULL * T);
+    pretouch_pages(R_y_log, sizeof(double) * T_s);
+    pretouch_pages(R_y_kwh, sizeof(double) * T_s);
+    pretouch_pages(a, sizeof(double) * 8ULL * G);
+    pretouch_pages(b, sizeof(double) * 8ULL * T);
+    pretouch_pages(diff_t, sizeof(double) * 8ULL * ((size_t)T + 1));
+    pretouch_pages(Pb, sizeof(double) * 8ULL * ((size_t)T + 1));
+    pretouch_pages(A_b, sizeof(double) * 8ULL * G);
+    pretouch_pages(b_y_soa, sizeof(double) * 2ULL * T_s);
+    pretouch_pages(Q_g, sizeof(double) * 2ULL * 6ULL * T_s);
+    pretouch_pages(P_Q, sizeof(double) * 2ULL * 5ULL * ((size_t)T + 1));
+    pretouch_pages(P_QQ, sizeof(double) * 2ULL * 15ULL * ((size_t)T + 1));
+    pretouch_pages(G_all, sizeof(double) * 15ULL * G);
+    pretouch_pages(h_log_all, sizeof(double) * 5ULL * G);
+    pretouch_pages(h_kwh_all, sizeof(double) * 5ULL * G);
+    pretouch_pages(diurnal_xx, sizeof(double) * 48ULL * G);
+    pretouch_pages(diurnal_xy_log, sizeof(double) * 48ULL * G);
+    pretouch_pages(diurnal_xy_kwh, sizeof(double) * 48ULL * G);
+    pretouch_pages(s0_buf, sizeof(double) * 8ULL * 5ULL * G);
+    pretouch_pages(a_wcb, sizeof(double) * 10ULL * G);
+    pretouch_pages(u_wcb, sizeof(double) * 10ULL * 5ULL * G);
+    pretouch_pages(sum_Q_i, sizeof(double) * 5ULL * G);
 
     uint64_t t_start_ticks = read_ticks();
     uint64_t freq_hz = read_cntfrq();
@@ -418,18 +489,18 @@ int main(int argc, char **argv) {
         double s_log = 0.0, s_kwh = 0.0;
         for (uint32_t k = 0; k < tl; k++) {
             double v = kp[k];
-            if (!is_finite_f64(v) || v < 0.0) return 7;
+            if (!is_finite_f64(v) || v < 0.0) {
+                close(in_fd);
+                return 7;
+            }
             if (v == 0.0) zero_cnt++;
-            double yl = log(v + c_off);
+            double yl = scalar_estrin_log(v + c_off);
             yp[k] = yl;
             s_log += yl;
             s_kwh += v;
             uint32_t t = ts + k;
             R_y_log[t] += yl;
             R_y_kwh[t] += v;
-            uint8_t h = t_hod[t];
-            sum_kwh_hod[h] += v;
-            cnt_hod[h] += 1;
         }
         S_i[(size_t)hh * 8 + 0] += s_log;
         S_i[(size_t)hh * 8 + 1] += s_kwh;
@@ -439,10 +510,14 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < T; t++) {
         R_t[(size_t)t * 8 + 0] = R_y_log[t];
         R_t[(size_t)t * 8 + 1] = R_y_kwh[t];
+        uint8_t h = t_hod[t];
+        sum_kwh_hod[h] += R_y_kwh[t];
+        cnt_hod[h] += (uint64_t)m_t[t];
     }
 
     /* ---------------- Stage 2: Exact Run-MAP TWFE (C = 8 columns) ---------------- */
     double map_final_max_da = 0.0;
+    double shift[8] = {0};
     for (uint32_t it = 0; it < max_map; it++) {
         memset(diff_t, 0, sizeof(double) * 8ULL * ((size_t)T + 1));
         for (uint32_t r = 0; r < R; r++) {
@@ -474,7 +549,6 @@ int main(int argc, char **argv) {
             const double *pe = Pb + (size_t)(runs[r].t_start + runs[r].t_len) * 8;
             for (int c = 0; c < 8; c++) ab[c] += pe[c] - ps[c];
         }
-        double shift[8];
         for (int c = 0; c < 8; c++) shift[c] = inv_n[0] * (S_i[c] - A_b[c]);
         double max_da = 0.0;
         for (uint32_t i = 0; i < G; i++) {
@@ -489,13 +563,13 @@ int main(int argc, char **argv) {
                 ai[c] = nv;
             }
         }
-        for (uint32_t t = 0; t < T; t++) {
-            if (m_t[t] > 0.0) {
-                double *bt = b + (size_t)t * 8;
-                for (int c = 0; c < 8; c++) bt[c] += shift[c];
-            }
-        }
         map_final_max_da = max_da;
+    }
+    for (uint32_t t = 0; t < T; t++) {
+        if (m_t[t] > 0.0) {
+            double *bt = b + (size_t)t * 8;
+            for (int c = 0; c < 8; c++) bt[c] += shift[c];
+        }
     }
 
     /* Build b_y_soa[2][T_s] and Q_g[2][6][T_s] = g * Z_t[k][t] - b[t][2+k] */
@@ -524,8 +598,6 @@ int main(int argc, char **argv) {
             }
         }
     }
-    double *sum_Q_i = (double *)calloc(5ULL * G, sizeof(double));
-    if (!sum_Q_i) return 6;
     for (uint32_t r = 0; r < R; r++) {
         uint32_t hh = runs[r].hh_id;
         int g = is_tou[hh];
@@ -546,7 +618,6 @@ int main(int argc, char **argv) {
             Gi[p] = Gi[p] - ai[j] * sqi[k] - ai[k] * sqi[j] + ni * ai[j] * ai[k];
         }
     }
-    free(sum_Q_i);
 
     /* ---------------- Stage 3: Streaming Pass 2 (Cross-products + Model 2 + Diurnal) ---------------- */
     for (uint32_t r = 0; r < R; r++) {
@@ -879,26 +950,39 @@ int main(int argc, char **argv) {
     }
 
     int out_fd = open(argv[2], O_WRONLY | O_CREAT, 0644);
-    if (out_fd < 0) return 4;
+    if (out_fd < 0) {
+        (void)close(in_fd);
+        return 4;
+    }
     struct stat st_out;
     if (fstat(out_fd, &st_out) != 0 || (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino)) {
-        close(out_fd);
+        (void)close(out_fd);
+        (void)close(in_fd);
         return 4;
     }
     if (ftruncate(out_fd, 0) != 0) {
-        close(out_fd);
+        (void)close(out_fd);
+        (void)close(in_fd);
         return 5;
     }
     size_t sent = 0;
     while (sent < sizeof(out_buf)) {
         ssize_t nw = write(out_fd, out_buf + sent, sizeof(out_buf) - sent);
         if (nw <= 0) {
-            close(out_fd);
+            (void)close(out_fd);
+            (void)close(in_fd);
             return 5;
         }
         sent += (size_t)nw;
     }
-    close(out_fd);
+    if (close(out_fd) != 0) {
+        (void)close(in_fd);
+        return 5;
+    }
+    if (close(in_fd) != 0) {
+        return 2;
+    }
+    free(sum_Q_i);
 
     printf("elapsed_ticks=%llu cntfrq_hz=%llu elapsed_ns=%llu eta_kwh=%.9f eta_log=%.9f\n",
            (unsigned long long)elapsed_ticks, (unsigned long long)freq_hz,

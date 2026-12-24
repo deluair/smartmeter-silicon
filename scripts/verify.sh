@@ -77,17 +77,46 @@ assert jpg.read_bytes()[:3] == b"\xff\xd8\xff", "Invalid JPEG magic"
 
 for pk in ("full_32m", "sample_971k"):
     p = b["panels"][pk]
-    pa = p["parity"]["arm64_vs_oracle"]
-    assert pa["parity_class"] == "A", f"{pk} parity class is {pa['parity_class']}, expected A"
-    assert pa["max_abs_err"] < 1e-11
+    for rk in ("arm64_vs_oracle", "c_neon_vs_oracle", "c_scalar_vs_oracle"):
+        pa = p["parity"][rk]
+        assert pa["parity_class"] == "A", f"{pk} {rk} parity class is {pa['parity_class']}, expected A"
+        assert pa["max_abs_err"] < 1e-11
+    assert "wall_speedups" in p and p["wall_speedups"]["vs_c_neon"] > 0
     assert p["timings"]["arm64_neon"]["cntfrq_hz"] > 0
     assert p["timings"]["c_neon"]["cntfrq_hz"] > 0
 
+# README-vs-JSON consistency checks
+readme = pathlib.Path("README.md").read_text(encoding="utf-8")
 full = b["panels"]["full_32m"]
+samp = b["panels"]["sample_971k"]
+expected_tokens = [
+    f"{actual_sz:,}",
+    actual_sha,
+    f"{b['binary']['neon_2d_opcode_count']}",
+    f"{full['timings']['arm64_neon']['median_ms']:.2f} ms",
+    f"{full['timings']['c_neon']['median_ms']:.2f} ms",
+    f"{full['timings']['c_scalar']['median_ms']:.2f} ms",
+    f"{full['timings']['arm64_neon']['median_wall_ms']:.2f} ms",
+    f"{full['speedups']['vs_c_neon']:.2f}×",
+    f"{full['wall_speedups']['vs_c_neon']:.2f}×",
+    f"{samp['timings']['arm64_neon']['median_ms']:.2f} ms",
+    f"{samp['timings']['c_neon']['median_ms']:.2f} ms",
+    f"{full['economics']['model1_kwh']['contrasts'][0]:+.5f}",
+    f"{full['economics']['model1_kwh']['contrasts'][1]:+.5f}",
+    f"{full['economics']['model1_kwh']['beta'][1]:+.5f}",
+    f"{full['economics']['model2_continuous']['eta_kwh']:+.5f}",
+    "<0.001",
+]
+for tok in expected_tokens:
+    assert tok in readme, f"README.md missing JSON-verified receipt token: {tok!r}"
+assert "0.000" not in readme or "0.000 kWh" in readme, "Unexpected 0.000 p-value in README.md"
+
 print(
-    f"  OK binary={actual_sz:,} B sha256={actual_sha[:12]}... | {png.name} ({w}x{h}, {png.stat().st_size:,} B) | "
+    f"  OK binary={actual_sz:,} B sha256={actual_sha[:12]}... ({b['binary']['neon_2d_opcode_count']} NEON .2d) | "
+    f"{png.name} ({w}x{h}, {png.stat().st_size:,} B) | "
     f"32.8M rows={full['timings']['arm64_neon']['median_ms']:.2f}ms "
-    f"({full['timings']['arm64_neon']['throughput_m_obs_s']:.1f}M obs/s, Class A)"
+    f"({full['timings']['arm64_neon']['throughput_m_obs_s']:.1f}M obs/s, {full['speedups']['vs_c_neon']:.2f}x vs NEON-C, Class A) | "
+    f"README-vs-JSON OK"
 )
 PY
 

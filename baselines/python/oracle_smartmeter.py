@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent NumPy/SciPy reference oracle for smartmeter-silicon.
+"""Reference NumPy implementation (oracle) for smartmeter-silicon.
 
 Implements the exact mathematical specification of the Low Carbon London Two-Way
 Fixed-Effects (Household FE + Half-Hour Time FE) DiD & Price-Elasticity Panel Engine:
@@ -8,8 +8,8 @@ Fixed-Effects (Household FE + Half-Hour Time FE) DiD & Price-Elasticity Panel En
   - Model 1a & 1b: K=5 TWFE-DiD (2013 High/Normal/Low + 2012 Placebo High/Low)
     on ln(kWh + c) and level kWh/hh with exact Liang-Zeger CR1 household-clustered SEs
   - Model 2: Continuous log-price elasticity ln(P_it) on ln(kWh + c) and level kWh/hh
-  - Model 3: 48-slot diurnal (half-hour-of-day) peak/off-peak response profile + CR1 SEs
-  - Exact FWL-projected Restricted Rademacher Wild Cluster Bootstrap (B draws, SplitMix64)
+  - Model 3: 48-slot descriptive diurnal (half-hour-of-day) residual decomposition + CR1 SEs
+  - FWL-projected Rademacher Restricted Wild Cluster Bootstrap (B draws, SplitMix64)
 """
 
 from __future__ import annotations

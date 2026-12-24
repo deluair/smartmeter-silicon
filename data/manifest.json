@@ -1,7 +1,7 @@
 {
   "dataset": "UK Power Networks \u2014 Low Carbon London Smart Meter Energy Consumption Data in London Households",
-  "license": "Open Government Licence / CC-BY 4.0 (London Datastore / UK Power Networks)",
-  "identification_note": "Low Carbon London dToU enrollment was opt-in / recruited (not a blind RCT). Using 2012 (flat 14.228 p/kWh for both groups) as pre-period and 2013 (dToU 67.20/11.76/3.99 p/kWh vs Std 14.228 p/kWh) gives a Two-Way Fixed-Effects Difference-in-Differences (TWFE-DiD) design with explicit 2012 calendar-matched pre-trend placebo tests.",
+  "license": "Creative Commons Attribution (CC-BY) — London Datastore / UK Power Networks",
+  "identification_note": "Low Carbon London dToU enrollment was opt-in / recruited (not a blind RCT, UKPN Report A3). Using 2012 (flat 14.228 p/kWh for both groups) as pre-period and 2013 (dToU 67.20/11.76/3.99 p/kWh vs Std 14.228 p/kWh) gives a Two-Way Fixed-Effects Difference-in-Differences (TWFE-DiD) design with explicit 2012 calendar-matched pre-trend placebo tests.",
   "sources": {
     "dataset_page": "https://data.london.gov.uk/dataset/smartmeter-energy-use-data-in-london-households",
     "tariffs_xlsx_url": "https://data.london.gov.uk/download/vqm0d/14855047-44c2-4856-8a48-e5649200e6ce/Tariffs.xlsx",

@@ -116,6 +116,7 @@ S_A_WCB = 536
 S_U_M2 = 544
 S_HH_SEEN = 552
 S_OUT_BUF = 560
+S_IN_FD = 568
 
 # Inline fixed scratchpad buffers inside first 4 KiB of S_BASE (x20)
 OFF_SUM_HOD = 1024    # 48 * 8 = 384 B
@@ -184,11 +185,11 @@ def add_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_rodata("k_mant_mask_2d", struct.pack("<QQ", 0x000FFFFFFFFFFFFF, 0x000FFFFFFFFFFFFF), align=16)
     asm.add_rodata("k_one_exp_2d", struct.pack("<QQ", 0x3FF0000000000000, 0x3FF0000000000000), align=16)
     asm.add_rodata("k_bias_2d", struct.pack("<qq", 1023, 1023), align=16)
-    asm.add_rodata("k_one_i_2d", struct.pack("<qq", 1, 1), align=16)
+    asm.add_rodata("k_sub54_i_2d", struct.pack("<qq", 54, 54), align=16)
     asm.add_f64x2_const("k_sqrt2_2d", 1.41421356237309504880)
     asm.add_f64x2_const("k_half_2d", 0.5)
     asm.add_f64x2_const("k_one_2d", 1.0)
-    asm.add_f64x2_const("k_two_2d", 2.0)
+    asm.add_f64x2_const("k_two54_2d", 18014398509481984.0)  # 2^54 subnormal scaling
     asm.add_f64x2_const("k_ln2_2d", 0.69314718055994530942)
     for k in (17, 15, 13, 11, 9, 7, 5, 3):
         asm.add_f64x2_const(f"k_inv{k}_2d", 1.0 / float(k))
@@ -217,11 +218,11 @@ def emit_load_log_constants(asm: Arm64Asm) -> None:
     asm.ldr_q_lit(17, "k_mant_mask_2d")
     asm.ldr_q_lit(18, "k_one_exp_2d")
     asm.ldr_q_lit(19, "k_bias_2d")
-    asm.ldr_q_lit(20, "k_one_i_2d")
+    asm.ldr_q_lit(20, "k_sub54_i_2d")
     asm.ldr_q_lit(21, "k_sqrt2_2d")
     asm.ldr_q_lit(22, "k_half_2d")
     asm.ldr_q_lit(23, "k_one_2d")
-    asm.ldr_q_lit(24, "k_two_2d")
+    asm.ldr_q_lit(24, "k_two54_2d")
     asm.ldr_q_lit(25, "k_ln2_2d")
     asm.ldr_d(26, 20, S_LOG_C)
     asm.dup_2d_elem0(26, 26)
@@ -229,51 +230,58 @@ def emit_load_log_constants(asm: Arm64Asm) -> None:
 
 
 def emit_neon_log_v1_from_v0(asm: Arm64Asm) -> None:
-    """Compute v1.2d = ln(v0.2d + v26.2d) using Estrin's parallel tree; clobbers v1..v7, v30, v31.
+    """Compute v1.2d = ln(v0.2d + v26.2d) with branchless 2^54 subnormal scaling & Estrin tree.
 
-    Preserves v0 (kwh), v8..v29. Accuracy < 5e-16 across all x > 0.
-    Cuts polynomial critical path from 8 serial FMAs (32 cyc) to 3 parallel levels (12 cyc).
+    Clobbers v1..v7, v30, v31. Preserves v0 (kwh), v8..v29.
+    Evaluates the degree-17 odd-power series 2u * sum_{k=0..8} u^(2k)/(2k+1) in 4 dependent FMA stages.
+    Subnormal-safe across all positive finite IEEE-754 FP64 inputs down to 2^-1074.
     """
     # v1 = x = v0 + c
     asm.fadd_2d(1, 0, 26)
-    # e (v2) = (xi >> 52) - 1023
-    asm.ushr_2d_imm(2, 1, 52)
+    # Branchless 2^54 subnormal scaling: is_sub (v4) = ((x & exp_mask) == 0)
+    asm.and_v16b(2, 1, 16)
+    asm.cmeq_2d(4, 2, 27)
+    asm.fmul_2d(5, 1, 24)      # x * 2^54
+    asm.orr_v16b(6, 4, 4)
+    asm.bsl_16b(6, 5, 1)       # v6 = x_norm (guaranteed normalized)
+    # e (v2) = (x_norm >> 52) - 1023 - (is_sub & 54)
+    asm.ushr_2d_imm(2, 6, 52)
     asm.sub_2d(2, 2, 19)
-    # m (v3) = (xi & mant_mask) | one_exp
-    asm.and_v16b(3, 1, 17)
+    asm.and_v16b(4, 4, 20)
+    asm.sub_2d(2, 2, 4)
+    # m (v3) = (x_norm & mant_mask) | one_exp
+    asm.and_v16b(3, 6, 17)
     asm.orr_v16b(3, 3, 18)
-    # gt (v4) = (m > sqrt2)
+    # gt (v4) = (m > sqrt2); m_adj = gt ? m*0.5 : m; e_adj = e - gt (gt is -1 or 0)
     asm.fcmgt_2d(4, 3, 21)
     asm.fmul_2d(5, 3, 22)
-    asm.orr_v16b(6, 4, 4)
-    asm.bsl_16b(6, 5, 3)   # v6 = m_adj
-    asm.add_2d(5, 2, 20)
-    asm.bsl_16b(4, 5, 2)   # v4 = e_adj (int64x2)
+    asm.sub_2d(2, 2, 4)        # v2 = e_adj (int64x2)
+    asm.bsl_16b(4, 5, 3)       # v4 = m_adj
     # u (v3) = (m_adj - 1) / (m_adj + 1)
-    asm.fsub_2d(5, 6, 23)
-    asm.fadd_2d(7, 6, 23)
+    asm.fsub_2d(5, 4, 23)
+    asm.fadd_2d(7, 4, 23)
     asm.fdiv_2d(3, 5, 7)
-    # Powers: u2 (v5), u4 (v2), u8 (v1)
-    asm.fmul_2d(5, 3, 3)   # u2
-    asm.scvtf_2d(4, 4)     # convert e_adj -> fp64 in parallel with u2!
-    asm.fmul_2d(2, 5, 5)   # u4
-    # Estrin level 1 (4 independent FMAs in parallel!):
-    asm.orr_v16b(30, 23, 23)  # 1
-    asm.orr_v16b(31, 14, 14)  # 1/5
-    asm.orr_v16b(6, 12, 12)   # 1/9
-    asm.orr_v16b(7, 10, 10)   # 1/13
-    asm.fmla_2d(30, 15, 5)    # 1 + (1/3)*u2
-    asm.fmla_2d(31, 13, 5)    # 1/5 + (1/7)*u2
-    asm.fmla_2d(6, 11, 5)     # 1/9 + (1/11)*u2
-    asm.fmla_2d(7, 9, 5)      # 1/13 + (1/15)*u2
-    asm.fmul_2d(1, 2, 2)      # u8
-    # Estrin level 2 (2 independent FMAs in parallel!):
-    asm.fmla_2d(30, 31, 2)    # (1..u2/3) + u4*(1/5..u2/7)
-    asm.fmla_2d(6, 7, 2)      # (1/9..u2/11) + u4*(1/13..u2/15)
-    # Estrin level 3: add u8*(1/17) to v6, then p = v30 + u8*v6
+    # Powers: u2 (v5), u4 (v2), u8 (v1); scvtf e_adj in parallel with u2
+    asm.scvtf_2d(4, 2)         # v4 = (double)e_adj
+    asm.fmul_2d(5, 3, 3)       # u2
+    asm.fmul_2d(2, 5, 5)       # u4
+    # Estrin stage 1 (4 independent FMAs in parallel):
+    asm.orr_v16b(30, 23, 23)   # 1
+    asm.orr_v16b(31, 14, 14)   # 1/5
+    asm.orr_v16b(6, 12, 12)    # 1/9
+    asm.orr_v16b(7, 10, 10)    # 1/13
+    asm.fmla_2d(30, 15, 5)     # 1 + (1/3)*u2
+    asm.fmla_2d(31, 13, 5)     # 1/5 + (1/7)*u2
+    asm.fmla_2d(6, 11, 5)      # 1/9 + (1/11)*u2
+    asm.fmla_2d(7, 9, 5)       # 1/13 + (1/15)*u2
+    asm.fmul_2d(1, 2, 2)       # u8
+    # Estrin stage 2 (2 independent FMAs in parallel):
+    asm.fmla_2d(30, 31, 2)     # q0
+    asm.fmla_2d(6, 7, 2)       # q1
+    # Estrin stages 3 & 4: q1 += u8*(1/17), p = q0 + u8*q1
     asm.fmla_2d(6, 8, 1)
-    asm.fmul_2d(7, 24, 3)     # 2 * u (overlapped!)
-    asm.fmla_2d(30, 6, 1)     # p
+    asm.fadd_2d(7, 3, 3)       # 2 * u = u + u
+    asm.fmla_2d(30, 6, 1)      # p
     # ln(x) = (2*u)*p + e_adj * ln2
     asm.fmul_2d(1, 7, 30)
     asm.fmla_2d(1, 4, 25)
@@ -867,7 +875,7 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.cmp(0, 19)
     asm.b_cond("lo", "_s1_si_x")
 
-    # 1e. NEON .2d Streaming Pass 1 over all R runs (N observations)
+    # 1e. NEON .2d Streaming Pass 1 over all R runs (4-wide dual-interleaved LDP/STP hot loop)
     emit_load_log_constants(asm)  # v8..v27 permanently resident!
     asm.ldr(19, 20, S_R)          # R
     asm.ldr(21, 20, S_RUNS)       # runs
@@ -875,11 +883,8 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.ldr(23, 20, S_Y_LOG)      # y_log
     asm.ldr(24, 20, S_R_YLOG)     # R_y_log
     asm.ldr(25, 20, S_R_YKWH)     # R_y_kwh
-    asm.ldr(26, 20, S_T_HOD)      # t_hod
     asm.ldr(27, 20, S_S_I)        # S_i
     asm.movz(28, 0)               # zero_cnt
-    asm.add_imm(15, 20, OFF_SUM_HOD)  # hoisted outside run & vec loops!
-    asm.add_imm(16, 20, OFF_CNT_HOD)
 
     asm.movz(0, 0)  # r = 0..R-1
     asm.label("_p1_run")
@@ -896,21 +901,162 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.lsl_imm(7, 4, 3)
     asm.add(10, 24, 7)      # ryl = R_y_log + ts
     asm.add(11, 25, 7)      # ryk = R_y_kwh + ts
-    asm.add(12, 26, 4)      # hodp = t_hod + ts
 
     asm.eor_v16b(28, 28, 28)  # acc_log
     asm.eor_v16b(29, 29, 29)  # acc_kwh
 
-    # Vector loop: 2 observations per iter while tl >= 2
-    asm.label("_p1_vec")
+    # 4-wide paired LDP/STP vector loop (2 interleaved subnormal-safe Estrin logs!)
+    asm.label("_p1_vec4")
+    asm.cmp_imm(5, 4)
+    asm.b_cond("lo", "_p1_vec2")
+    asm.ldp_q_post(0, 1, 8, 32)  # v0 = kwh_A, v1 = kwh_B
+
+    # Validate finite & >= 0 across ALL 4 lanes with 1 combined branch!
+    asm.and_v16b(2, 0, 16)
+    asm.cmeq_2d(2, 2, 16)
+    asm.fcmge_2d(3, 0, 27)
+    asm.bic_v16b(3, 3, 2)
+    asm.and_v16b(4, 1, 16)
+    asm.cmeq_2d(4, 4, 16)
+    asm.fcmge_2d(5, 1, 27)
+    asm.bic_v16b(5, 5, 4)
+    asm.and_v16b(3, 3, 5)
+    asm.fmov_x_d(13, 3)
+    asm.umov_x_d1(14, 3)
+    asm.and_reg(13, 13, 14)
+    asm.cmn_imm(13, 1)
+    asm.b_cond("eq", "_p1_v4ok")
+    emit_exit(asm, 7)
+    asm.label("_p1_v4ok")
+
+    # Count exact zeros across all 4 lanes (fcmeq yields 0 or -1 -> sum negated)
+    asm.fcmeq_2d(2, 0, 27)
+    asm.fcmeq_2d(4, 1, 27)
+    asm.add_2d(2, 2, 4)
+    asm.fmov_x_d(13, 2)
+    asm.umov_x_d1(14, 2)
+    asm.add(13, 13, 14)
+    asm.sub(28, 28, 13)
+
+    # Fold kwh_A & kwh_B into acc_kwh and R_y_kwh[t..t+3] now (freeing v0, v1!)
+    asm.fadd_2d(29, 29, 0)
+    asm.fadd_2d(29, 29, 1)
+    asm.ldp_q(2, 3, 11, 0)
+    asm.fadd_2d(2, 2, 0)
+    asm.fadd_2d(3, 3, 1)
+    asm.stp_q_post(2, 3, 11, 32)
+
+    # x_A = kwh_A + c, x_B = kwh_B + c
+    asm.fadd_2d(0, 0, 26)
+    asm.fadd_2d(1, 1, 26)
+
+    # Branchless 2^54 subnormal scaling for A & B
+    asm.and_v16b(2, 0, 16)
+    asm.cmeq_2d(2, 2, 27)      # v2 = is_sub_A
+    asm.fmul_2d(4, 0, 24)
+    asm.orr_v16b(6, 2, 2)
+    asm.bsl_16b(6, 4, 0)       # v6 = xA_norm
+    asm.and_v16b(3, 1, 16)
+    asm.cmeq_2d(3, 3, 27)      # v3 = is_sub_B
+    asm.fmul_2d(5, 1, 24)
+    asm.orr_v16b(7, 3, 3)
+    asm.bsl_16b(7, 5, 1)       # v7 = xB_norm
+
+    # Extract eA, eB, mA, mB
+    asm.ushr_2d_imm(0, 6, 52)
+    asm.sub_2d(0, 0, 19)
+    asm.and_v16b(2, 2, 20)
+    asm.sub_2d(0, 0, 2)        # v0 = eA
+    asm.ushr_2d_imm(1, 7, 52)
+    asm.sub_2d(1, 1, 19)
+    asm.and_v16b(3, 3, 20)
+    asm.sub_2d(1, 1, 3)        # v1 = eB
+    asm.and_v16b(6, 6, 17)
+    asm.orr_v16b(6, 6, 18)     # v6 = mA
+    asm.and_v16b(7, 7, 17)
+    asm.orr_v16b(7, 7, 18)     # v7 = mB
+
+    # m > sqrt2 adjustment for A & B
+    asm.fcmgt_2d(2, 6, 21)
+    asm.fmul_2d(4, 6, 22)
+    asm.sub_2d(0, 0, 2)        # v0 = eA_adj
+    asm.bsl_16b(2, 4, 6)       # v2 = mA_adj
+    asm.fcmgt_2d(3, 7, 21)
+    asm.fmul_2d(5, 7, 22)
+    asm.sub_2d(1, 1, 3)        # v1 = eB_adj
+    asm.bsl_16b(3, 5, 7)       # v3 = mB_adj
+
+    # Back-to-back parallel fdiv_2d + overlapped scvtf_2d!
+    asm.fsub_2d(4, 2, 23)
+    asm.fadd_2d(6, 2, 23)
+    asm.fsub_2d(5, 3, 23)
+    asm.fadd_2d(7, 3, 23)
+    asm.fdiv_2d(2, 4, 6)       # v2 = uA
+    asm.fdiv_2d(3, 5, 7)       # v3 = uB
+    asm.scvtf_2d(0, 0)         # v0 = (double)eA_adj
+    asm.scvtf_2d(1, 1)         # v1 = (double)eB_adj
+
+    # Estrin A (v2=uA, v0=eA_f -> v2=ln(xA))
+    asm.fmul_2d(4, 2, 2)
+    asm.fmul_2d(5, 4, 4)
+    asm.orr_v16b(30, 23, 23)
+    asm.orr_v16b(31, 14, 14)
+    asm.orr_v16b(6, 12, 12)
+    asm.orr_v16b(7, 10, 10)
+    asm.fmla_2d(30, 15, 4)
+    asm.fmla_2d(31, 13, 4)
+    asm.fmla_2d(6, 11, 4)
+    asm.fmla_2d(7, 9, 4)
+    asm.fmul_2d(4, 5, 5)
+    asm.fmla_2d(30, 31, 5)
+    asm.fmla_2d(6, 7, 5)
+    asm.fmla_2d(6, 8, 4)
+    asm.fadd_2d(7, 2, 2)
+    asm.fmla_2d(30, 6, 4)
+    asm.fmul_2d(2, 7, 30)
+    asm.fmla_2d(2, 0, 25)      # v2 = ln(xA)
+
+    # Estrin B (v3=uB, v1=eB_f -> v3=ln(xB))
+    asm.fmul_2d(4, 3, 3)
+    asm.fmul_2d(5, 4, 4)
+    asm.orr_v16b(30, 23, 23)
+    asm.orr_v16b(31, 14, 14)
+    asm.orr_v16b(6, 12, 12)
+    asm.orr_v16b(7, 10, 10)
+    asm.fmla_2d(30, 15, 4)
+    asm.fmla_2d(31, 13, 4)
+    asm.fmla_2d(6, 11, 4)
+    asm.fmla_2d(7, 9, 4)
+    asm.fmul_2d(4, 5, 5)
+    asm.fmla_2d(30, 31, 5)
+    asm.fmla_2d(6, 7, 5)
+    asm.fmla_2d(6, 8, 4)
+    asm.fadd_2d(7, 3, 3)
+    asm.fmla_2d(30, 6, 4)
+    asm.fmul_2d(3, 7, 30)
+    asm.fmla_2d(3, 1, 25)      # v3 = ln(xB)
+
+    # Store y_log[k..k+3], update acc_log & R_y_log[t..t+3]
+    asm.stp_q_post(2, 3, 9, 32)
+    asm.fadd_2d(28, 28, 2)
+    asm.fadd_2d(28, 28, 3)
+    asm.ldp_q(4, 5, 10, 0)
+    asm.fadd_2d(4, 4, 2)
+    asm.fadd_2d(5, 5, 3)
+    asm.stp_q_post(4, 5, 10, 32)
+
+    asm.sub_imm(5, 5, 4)
+    asm.b("_p1_vec4")
+
+    # 2-wide vector tail (0 or 1 pair)
+    asm.label("_p1_vec2")
     asm.cmp_imm(5, 2)
     asm.b_cond("lo", "_p1_tail")
-    asm.ldr_q_post(0, 8, 16)  # v0 = [kwh0, kwh1]
-    # Validate finite & >= 0 for BOTH lanes in 5 instructions!
+    asm.ldr_q_post(0, 8, 16)
     asm.and_v16b(1, 0, 16)
-    asm.cmeq_2d(1, 1, 16)     # bad_fin
-    asm.fcmge_2d(2, 0, 27)    # ok_ge0
-    asm.bic_v16b(2, 2, 1)     # ok_both = ok_ge0 & ~bad_fin
+    asm.cmeq_2d(1, 1, 16)
+    asm.fcmge_2d(2, 0, 27)
+    asm.bic_v16b(2, 2, 1)
     asm.fmov_x_d(13, 2)
     asm.umov_x_d1(14, 2)
     asm.and_reg(13, 13, 14)
@@ -919,7 +1065,6 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     emit_exit(asm, 7)
     asm.label("_p1_vok")
 
-    # Count exact zeros
     asm.fcmeq_2d(1, 0, 27)
     asm.fmov_x_d(13, 1)
     asm.umov_x_d1(14, 1)
@@ -928,40 +1073,17 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.add(28, 28, 13)
     asm.add(28, 28, 14)
 
-    # Exact 2-wide NEON FP64 natural log: v1 = ln(v0 + c)
     emit_neon_log_v1_from_v0(asm)
     asm.str_q_post(1, 9, 16)
     asm.fadd_2d(28, 28, 1)
     asm.fadd_2d(29, 29, 0)
-
-    # R_y_log[t..t+1] += v1, R_y_kwh[t..t+1] += v0
     asm.ldr_q(2, 10, 0)
     asm.fadd_2d(2, 2, 1)
     asm.str_q_post(2, 10, 16)
     asm.ldr_q(2, 11, 0)
     asm.fadd_2d(2, 2, 0)
     asm.str_q_post(2, 11, 16)
-
-    # Update sum_kwh_hod & cnt_hod for lane 0 and lane 1 (x15/x16 hoisted!)
-    asm.ldrb_post(13, 12, 1)  # h0
-    asm.ldrb_post(14, 12, 1)  # h1
-    asm.ldr_d_reg_lsl3(2, 15, 13)
-    asm.fadd_d(2, 2, 0)       # lane 0 of v0
-    asm.str_d_reg_lsl3(2, 15, 13)
-    asm.ldr_reg_lsl3(17, 16, 13)
-    asm.add_imm(17, 17, 1)
-    asm.str_reg_lsl3(17, 16, 13)
-
-    asm.ext_v16b(2, 0, 0, 8)    # d2 = lane 1 of v0
-    asm.ldr_d_reg_lsl3(3, 15, 14)
-    asm.fadd_d(3, 3, 2)
-    asm.str_d_reg_lsl3(3, 15, 14)
-    asm.ldr_reg_lsl3(17, 16, 14)
-    asm.add_imm(17, 17, 1)
-    asm.str_reg_lsl3(17, 16, 14)
-
     asm.sub_imm(5, 5, 2)
-    asm.b("_p1_vec")
 
     # Horizontal fold BEFORE scalar tail so scalar fadd_d never clobbers lane 1!
     asm.label("_p1_tail")
@@ -993,15 +1115,6 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.ldr_d(2, 11, 0)
     asm.fadd_d(2, 2, 0)
     asm.str_d(2, 11, 0)
-    asm.ldrb(13, 12, 0)
-    asm.add_imm(15, 20, OFF_SUM_HOD)
-    asm.add_imm(16, 20, OFF_CNT_HOD)
-    asm.ldr_d_reg_lsl3(2, 15, 13)
-    asm.fadd_d(2, 2, 0)
-    asm.str_d_reg_lsl3(2, 15, 13)
-    asm.ldr_reg_lsl3(17, 16, 13)
-    asm.add_imm(17, 17, 1)
-    asm.str_reg_lsl3(17, 16, 13)
 
     # Fold run accumulators into S_i[hh][0..1] and global totals
     asm.label("_p1_run_fold")
@@ -1026,9 +1139,13 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
 
     asm.str(28, 20, S_ZERO_CNT)
 
-    # Copy R_y_log & R_y_kwh into R_t[t][0..1]
+    # Copy R_y_log & R_y_kwh into R_t[t][0..1] and accumulate O(T) sum_kwh_hod & cnt_hod!
     asm.ldr(19, 20, S_T)
     asm.ldr(14, 20, S_R_T)
+    asm.ldr(15, 20, S_T_HOD)
+    asm.ldr(16, 20, S_M_T)
+    asm.add_imm(17, 20, OFF_SUM_HOD)
+    asm.add_imm(26, 20, OFF_CNT_HOD)
     asm.movz(0, 0)
     asm.label("_p1_rt_cp")
     asm.ldr_d_reg_lsl3(0, 24, 0)
@@ -1037,6 +1154,15 @@ def emit_stage1_pass1(asm: Arm64Asm) -> None:
     asm.add(2, 14, 1)
     asm.str_d(0, 2, 0)
     asm.str_d(1, 2, 8)
+    asm.ldrb_reg(3, 15, 0)     # h = t_hod[t]
+    asm.ldr_d_reg_lsl3(2, 17, 3)
+    asm.fadd_d(2, 2, 1)
+    asm.str_d_reg_lsl3(2, 17, 3)
+    asm.ldr_d_reg_lsl3(3, 16, 0)  # m_t[t]
+    asm.fcvtzs_x_d(4, 3)
+    asm.ldr_reg_lsl3(5, 26, 3)
+    asm.add(5, 5, 4)
+    asm.str_reg_lsl3(5, 26, 3)
     asm.add_imm(0, 0, 1)
     asm.cmp(0, 19)
     asm.b_cond("lo", "_p1_rt_cp")
@@ -1089,7 +1215,7 @@ def emit_stage2_run_map_and_gram(asm: Arm64Asm) -> None:
     asm.cmp(0, 21)
     asm.b_cond("lo", "_map_diff_r")
 
-    # 2c. Prefix sum acc += diff_t[t], b[t] = inv_m[t]*(R_t[t]-acc), Pb[t+1] = Pb[t]+b[t]
+    # 2c. Prefix sum acc += diff_t[t], b[t] = inv_m[t]*(R_t[t]-acc), Pb[t+1] = Pb[t]+b[t] (paired LDP/STP)
     asm.ldr(9, 20, S_INV_M)
     asm.ldr(10, 20, S_R_T)
     asm.ldr(11, 20, S_B_FE)
@@ -1105,20 +1231,30 @@ def emit_stage2_run_map_and_gram(asm: Arm64Asm) -> None:
     asm.label("_map_bt")
     asm.ldr_d_reg_lsl3(7, 9, 0)
     asm.dup_2d_elem0(7, 7)  # vim
-    for k in range(4):
-        off = k * 16
-        asm.ldr_q(0, 12, off)
-        asm.fadd_2d(8 + k, 8 + k, 0)
-        asm.ldr_q(1, 13, off)
-        asm.fsub_2d(1, 1, 8 + k)
-        asm.fmul_2d(1, 7, 1)
-        asm.str_q(1, 14, off)
-        asm.fadd_2d(12 + k, 12 + k, 1)
-        asm.str_q(12 + k, 15, off)
-    asm.add_imm(12, 12, 64)
-    asm.add_imm(13, 13, 64)
-    asm.add_imm(14, 14, 64)
-    asm.add_imm(15, 15, 64)
+    asm.ldp_q_post(0, 1, 12, 32)
+    asm.ldp_q_post(2, 3, 12, 32)
+    asm.fadd_2d(8, 8, 0)
+    asm.fadd_2d(9, 9, 1)
+    asm.fadd_2d(10, 10, 2)
+    asm.fadd_2d(11, 11, 3)
+    asm.ldp_q_post(0, 1, 13, 32)
+    asm.ldp_q_post(2, 3, 13, 32)
+    asm.fsub_2d(0, 0, 8)
+    asm.fsub_2d(1, 1, 9)
+    asm.fsub_2d(2, 2, 10)
+    asm.fsub_2d(3, 3, 11)
+    asm.fmul_2d(0, 7, 0)
+    asm.fmul_2d(1, 7, 1)
+    asm.fmul_2d(2, 7, 2)
+    asm.fmul_2d(3, 7, 3)
+    asm.stp_q_post(0, 1, 14, 32)
+    asm.stp_q_post(2, 3, 14, 32)
+    asm.fadd_2d(12, 12, 0)
+    asm.fadd_2d(13, 13, 1)
+    asm.fadd_2d(14, 14, 2)
+    asm.fadd_2d(15, 15, 3)
+    asm.stp_q_post(12, 13, 15, 32)
+    asm.stp_q_post(14, 15, 15, 32)
     asm.add_imm(0, 0, 1)
     asm.cmp(0, 22)
     asm.b_cond("lo", "_map_bt")
@@ -1196,7 +1332,11 @@ def emit_stage2_run_map_and_gram(asm: Arm64Asm) -> None:
     asm.fmaxp_d(20, 20)
     asm.str_d(20, 20, S_MAP_MAXDA)
 
-    # 2f. Add shift to b[t] where m_t[t] > 0
+    asm.add_imm(28, 28, 1)
+    asm.cmp(28, 19)
+    asm.b_cond("lo", "_map_iter")
+
+    # 2f. Add final iteration shift (v16..v19) to b[t] once where m_t[t] > 0
     asm.ldr(9, 20, S_M_T)
     asm.ldr(11, 20, S_B_FE)
     asm.movz(0, 0)
@@ -1204,20 +1344,19 @@ def emit_stage2_run_map_and_gram(asm: Arm64Asm) -> None:
     asm.ldr_d_reg_lsl3(0, 9, 0)
     asm.fcmp_d_zero(0)
     asm.b_cond("ls", "_map_sh_next")
-    for k in range(4):
-        off = k * 16
-        asm.ldr_q(1, 11, off)
-        asm.fadd_2d(1, 1, 16 + k)
-        asm.str_q(1, 11, off)
+    asm.ldp_q(1, 2, 11, 0)
+    asm.ldp_q(3, 4, 11, 32)
+    asm.fadd_2d(1, 1, 16)
+    asm.fadd_2d(2, 2, 17)
+    asm.fadd_2d(3, 3, 18)
+    asm.fadd_2d(4, 4, 19)
+    asm.stp_q(1, 2, 11, 0)
+    asm.stp_q(3, 4, 11, 32)
     asm.label("_map_sh_next")
     asm.add_imm(11, 11, 64)
     asm.add_imm(0, 0, 1)
     asm.cmp(0, 22)
     asm.b_cond("lo", "_map_sh_b")
-
-    asm.add_imm(28, 28, 1)
-    asm.cmp(28, 19)
-    asm.b_cond("lo", "_map_iter")
 
     # 2g. Build b_y_soa[2][T_s] and Q_g[2][6][T_s]
     asm.ldr(19, 20, S_T)
@@ -1257,63 +1396,97 @@ def emit_stage2_run_map_and_gram(asm: Arm64Asm) -> None:
     asm.cmp(0, 19)
     asm.b_cond("lo", "_s2_qg")
 
-    # 2h. Exact O(T + R) household Gram matrices G_all[G][15] via P_Q & P_QQ
+    # 2h. Exact O(T + R) household Gram matrices G_all[G][15] via 5-way parallel P_Q & P_QQ streams
     asm.ldr(19, 20, S_T)
     asm.add_imm(24, 19, 1)  # Tp1 = T + 1
     asm.lsl_imm(25, 24, 3)  # Tp1 * 8
     asm.ldr(13, 20, S_P_Q)
     asm.ldr(14, 20, S_P_QQ)
-    asm.add_imm(15, 20, OFF_QV5)
-    asm.adr(16, "k_sym5_j")
-    asm.adr(17, "k_sym5_k")
 
     asm.movz(26, 0)  # g = 0, 1
     asm.label("_s2_pq_g")
-    asm.movz(0, 0)   # t = 0..T-1
+    # 5-way parallel P_Q[(g*5 + 0..4)*Tp1 + 0..T] (zero FADD dependency stall!)
+    asm.movz(1, 6)
+    asm.mul(2, 26, 1)
+    asm.mul(2, 2, 22)
+    asm.add(2, 12, 2)       # x2 = q0 = &Q_g[(g*6+0)*T_s]
+    asm.add(3, 2, 22)       # x3 = q1
+    asm.add(4, 3, 22)       # x4 = q2
+    asm.add(5, 4, 22)       # x5 = q3
+    asm.add(6, 5, 22)       # x6 = q4
+
+    asm.movz(1, 5)
+    asm.mul(7, 26, 1)
+    asm.mul(7, 7, 25)
+    asm.add(7, 13, 7)       # x7 = pq0
+    asm.add(8, 7, 25)       # x8 = pq1
+    asm.add(9, 8, 25)       # x9 = pq2
+    asm.add(10, 9, 25)      # x10 = pq3
+    asm.add(11, 10, 25)     # x11 = pq4
+
+    for r in range(5):
+        asm.eor_v16b(r, r, r)
+    for dst in (7, 8, 9, 10, 11):
+        asm.str_d_post(0, dst, 8)
+
+    asm.mov(0, 19)  # rem = T
     asm.label("_s2_pq_t")
-    # Load qv[0..4] = Q_g[(g*6+j)*T_s + t] and update P_Q[(g*5+j)*Tp1 + t+1]
-    asm.movz(1, 0)   # j = 0..4
-    asm.label("_s2_pq_j")
-    asm.movz(2, 6)
-    asm.madd(3, 26, 2, 1)  # g*6 + j
-    asm.madd(3, 3, 21, 0)  # (g*6+j)*T_s + t
-    asm.ldr_d_reg_lsl3(0, 12, 3)
-    asm.str_d_reg_lsl3(0, 15, 1)
-    asm.movz(2, 5)
-    asm.madd(3, 26, 2, 1)  # g*5 + j
-    asm.madd(3, 3, 24, 0)  # (g*5+j)*Tp1 + t
-    asm.ldr_d_reg_lsl3(1, 13, 3)
-    asm.fadd_d(1, 1, 0)
-    asm.add_imm(3, 3, 1)
-    asm.str_d_reg_lsl3(1, 13, 3)
-    asm.add_imm(1, 1, 1)
-    asm.cmp_imm(1, 5)
-    asm.b_cond("lo", "_s2_pq_j")
+    for idx, (src, dst) in enumerate(((2, 7), (3, 8), (4, 9), (5, 10), (6, 11))):
+        asm.ldr_d_post(5 + idx, src, 8)
+    for idx, dst in enumerate((7, 8, 9, 10, 11)):
+        asm.fadd_d(idx, idx, 5 + idx)
+        asm.str_d_post(idx, dst, 8)
+    asm.sub_imm(0, 0, 1)
+    asm.cbnz(0, "_s2_pq_t")
 
-    # Update P_QQ[(g*15+p)*Tp1 + t+1]
-    asm.movz(1, 0)   # p = 0..14
-    asm.label("_s2_pqq_p")
-    asm.ldrb_reg(4, 16, 1)
-    asm.ldrb_reg(5, 17, 1)
-    asm.ldr_d_reg_lsl3(0, 15, 4)
-    asm.ldr_d_reg_lsl3(1, 15, 5)
-    asm.movz(2, 15)
-    asm.madd(3, 26, 2, 1)  # g*15 + p
-    asm.madd(3, 3, 24, 0)
-    asm.ldr_d_reg_lsl3(2, 14, 3)
-    asm.fmadd_d(2, 0, 1, 2)
-    asm.add_imm(3, 3, 1)
-    asm.str_d_reg_lsl3(2, 14, 3)
-    asm.add_imm(1, 1, 1)
-    asm.cmp_imm(1, 15)
-    asm.b_cond("lo", "_s2_pqq_p")
+    # 15-way parallel P_QQ[(g*15 + 0..14)*Tp1 + 0..T] in 3 groups of 5 independent accumulators!
+    asm.movz(1, 15)
+    asm.mul(15, 26, 1)
+    asm.mul(15, 15, 25)
+    asm.add(15, 14, 15)     # x15 = &P_QQ[(g*15+0)*Tp1]
+    for grp_idx, pairs in enumerate((
+        ((0, 0), (0, 1), (0, 2), (0, 3), (0, 4)),
+        ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2)),
+        ((2, 3), (2, 4), (3, 3), (3, 4), (4, 4)),
+    )):
+        # Recompute q0..q4 bases in x2..x6
+        asm.movz(1, 6)
+        asm.mul(2, 26, 1)
+        asm.mul(2, 2, 22)
+        asm.add(2, 12, 2)
+        asm.add(3, 2, 22)
+        asm.add(4, 3, 22)
+        asm.add(5, 4, 22)
+        asm.add(6, 5, 22)
+        # Destination pointers for this group of 5 in x7..x11
+        asm.mov(7, 15)
+        for _ in range(grp_idx * 5):
+            asm.add(7, 7, 25)
+        asm.add(8, 7, 25)
+        asm.add(9, 8, 25)
+        asm.add(10, 9, 25)
+        asm.add(11, 10, 25)
+        for r in range(5):
+            asm.eor_v16b(r, r, r)
+        for dst in (7, 8, 9, 10, 11):
+            asm.str_d_post(0, dst, 8)
+        lbl = f"_s2_pqq_g{grp_idx}"
+        asm.mov(0, 19)
+        asm.label(lbl)
+        # Load all 5 q values for t into d5..d9
+        for q_i, q_ptr in enumerate((2, 3, 4, 5, 6)):
+            asm.ldr_d_post(5 + q_i, q_ptr, 8)
+        for p_i, (ja, kb) in enumerate(pairs):
+            asm.fmadd_d(p_i, 5 + ja, 5 + kb, p_i)
+            asm.str_d_post(p_i, 7 + p_i, 8)
+        asm.sub_imm(0, 0, 1)
+        asm.cbnz(0, lbl)
 
-    asm.add_imm(0, 0, 1)
-    asm.cmp(0, 19)
-    asm.b_cond("lo", "_s2_pq_t")
     asm.add_imm(26, 26, 1)
     asm.cmp_imm(26, 2)
     asm.b_cond("lo", "_s2_pq_g")
+    asm.adr(16, "k_sym5_j")
+    asm.adr(17, "k_sym5_k")
 
     # Accumulate sum_Q_i and raw sum_QQ into G_all over runs r = 0..R-1
     asm.ldr(19, 20, S_R)
@@ -1476,7 +1649,81 @@ def emit_stage3_pass2(asm: Arm64Asm) -> None:
     asm.ldr(13, 20, S_DIURNAL_XK)
     asm.add(13, 13, 14)     # x13 = dxk
 
-    # ZERO-SPILL NEON .2d Vector Loop: 2 observations per iter!
+    # 4-wide ZERO-SPILL NEON .2d paired LDP Vector Loop: 4 observations per iter!
+    asm.label("_p2_vec4")
+    asm.cmp_imm(25, 4)
+    asm.b_cond("lo", "_p2_vec")
+
+    # ytl_a (v0), ytl_b (v1) = yp - va0 - by0
+    asm.ldp_q_post(0, 1, 0, 32)
+    asm.ldp_q_post(4, 5, 2, 32)
+    asm.fsub_2d(0, 0, 8)
+    asm.fsub_2d(1, 1, 8)
+    asm.fsub_2d(0, 0, 4)
+    asm.fsub_2d(1, 1, 5)
+
+    # ytk_a (v2), ytk_b (v3) = kp - va1 - by1
+    asm.ldp_q_post(2, 3, 1, 32)
+    asm.ldp_q_post(4, 5, 3, 32)
+    asm.fsub_2d(2, 2, 9)
+    asm.fsub_2d(3, 3, 9)
+    asm.fsub_2d(2, 2, 4)
+    asm.fsub_2d(3, 3, 5)
+
+    # Stream q0..q4 with 256-bit paired ldp_q_post
+    for idx, qreg in enumerate((4, 5, 6, 7, 8)):
+        asm.ldp_q_post(4, 5, qreg, 32)
+        asm.fsub_2d(4, 4, 10 + idx)
+        asm.fsub_2d(5, 5, 10 + idx)
+        asm.fmla_2d(16 + idx, 4, 0)
+        asm.fmla_2d(16 + idx, 5, 1)
+        asm.fmla_2d(21 + idx, 4, 2)
+        asm.fmla_2d(21 + idx, 5, 3)
+
+    # Stream q5 (xp_a in v4, xp_b in v5) -> pair A (v6, v7, v29) & pair B (v30, v31, v5)
+    asm.ldp_q_post(4, 5, 9, 32)
+    asm.fsub_2d(4, 4, 15)
+    asm.fsub_2d(5, 5, 15)
+    asm.fmul_2d(6, 4, 4)      # px_a
+    asm.fmul_2d(7, 4, 0)      # pl_a
+    asm.fmul_2d(29, 4, 2)     # pk_a
+    asm.fmul_2d(30, 5, 5)     # px_b
+    asm.fmul_2d(31, 5, 1)     # pl_b
+    asm.fmul_2d(5, 5, 3)      # pk_b
+    asm.fadd_2d(26, 26, 6)
+    asm.fadd_2d(27, 27, 7)
+    asm.fadd_2d(28, 28, 29)
+    asm.fadd_2d(26, 26, 30)
+    asm.fadd_2d(27, 27, 31)
+    asm.fadd_2d(28, 28, 5)
+
+    # Load 4 consecutive t_hod bytes in one 32-bit load & update 48-slot diurnal arrays
+    asm.ldr_w_post(14, 10, 4)
+    for lane_idx, (bit_off, rx, rl, rk, do_ext) in enumerate((
+        (0, 6, 7, 29, False),
+        (8, 6, 7, 29, True),
+        (16, 30, 31, 5, False),
+        (24, 30, 31, 5, True),
+    )):
+        if do_ext:
+            asm.ext_v16b(rx, rx, rx, 8)
+            asm.ext_v16b(rl, rl, rl, 8)
+            asm.ext_v16b(rk, rk, rk, 8)
+        asm.ubfx(15, 14, bit_off, 8)
+        asm.ldr_d_reg_lsl3(0, 11, 15)
+        asm.ldr_d_reg_lsl3(1, 12, 15)
+        asm.ldr_d_reg_lsl3(2, 13, 15)
+        asm.fadd_d(0, 0, rx)
+        asm.fadd_d(1, 1, rl)
+        asm.fadd_d(2, 2, rk)
+        asm.str_d_reg_lsl3(0, 11, 15)
+        asm.str_d_reg_lsl3(1, 12, 15)
+        asm.str_d_reg_lsl3(2, 13, 15)
+
+    asm.sub_imm(25, 25, 4)
+    asm.b("_p2_vec4")
+
+    # 2-wide tail (0 or 1 pair)
     asm.label("_p2_vec")
     asm.cmp_imm(25, 2)
     asm.b_cond("lo", "_p2_tail")
@@ -2076,18 +2323,30 @@ def emit_stage5_wcb(asm: Arm64Asm) -> None:
     asm.add(14, 13, 22) # s0_3
     asm.add(15, 14, 22) # s0_4
 
-    # Pass 1 of WCB draw: ds[0..4] = sum_i w[i] * s0[j][i] in NEON .2d
-    for r in range(5):
+    # Pass 1 of WCB draw: ds[0..4] = sum_i w[i] * s0[j][i] (4-wide paired LDP + 2x accumulators)
+    for r in (0, 1, 2, 3, 4, 10, 11, 12, 13, 14):
         asm.eor_v16b(r, r, r)
     asm.mov(0, 9)   # w ptr
     asm.mov(1, 21)  # rem = G_s (even!)
-    asm.label("_wcb_ds_vec")
+    asm.label("_wcb_ds_vec4")
+    asm.cmp_imm(1, 4)
+    asm.b_cond("lo", "_wcb_ds_vec2")
+    asm.ldp_q_post(5, 6, 0, 32)
+    for idx, sreg in enumerate((11, 12, 13, 14, 15)):
+        asm.ldp_q_post(7, 8, sreg, 32)
+        asm.fmla_2d(idx, 5, 7)
+        asm.fmla_2d(10 + idx, 6, 8)
+    asm.sub_imm(1, 1, 4)
+    asm.b("_wcb_ds_vec4")
+    asm.label("_wcb_ds_vec2")
+    asm.cbz(1, "_wcb_ds_fold")
     asm.ldr_q_post(5, 0, 16)
     for idx, sreg in enumerate((11, 12, 13, 14, 15)):
         asm.ldr_q_post(6, sreg, 16)
         asm.fmla_2d(idx, 5, 6)
-    asm.sub_imm(1, 1, 2)
-    asm.cbnz(1, "_wcb_ds_vec")
+    asm.label("_wcb_ds_fold")
+    for idx in range(5):
+        asm.fadd_2d(idx, idx, 10 + idx)
 
     asm.add_imm(16, 20, OFF_DS5)
     for idx in range(5):
@@ -2140,10 +2399,27 @@ def emit_stage5_wcb(asm: Arm64Asm) -> None:
     asm.ldr(16, 20, S_A_WCB)
     asm.madd(16, 10, 22, 16)  # a_m
 
-    asm.eor_v16b(14, 14, 14)  # vsq
+    asm.eor_v16b(14, 14, 14)  # vsq_a
+    asm.eor_v16b(13, 13, 13)  # vsq_b
     asm.mov(0, 9)   # w ptr
     asm.mov(1, 21)  # rem = G_s
-    asm.label("_wcb_sq_vec")
+    asm.label("_wcb_sq_vec4")
+    asm.cmp_imm(1, 4)
+    asm.b_cond("lo", "_wcb_sq_vec2")
+    asm.ldp_q_post(0, 1, 0, 32)    # w_a, w_b
+    asm.ldp_q_post(2, 3, 16, 32)   # a_a, a_b
+    asm.fmul_2d(0, 0, 2)           # qsi_a
+    asm.fmul_2d(1, 1, 3)           # qsi_b
+    for idx, ureg in enumerate((11, 12, 13, 14, 15)):
+        asm.ldp_q_post(4, 5, ureg, 32)
+        asm.fmls_2d(0, 4, 8 + idx)
+        asm.fmls_2d(1, 5, 8 + idx)
+    asm.fmla_2d(14, 0, 0)
+    asm.fmla_2d(13, 1, 1)
+    asm.sub_imm(1, 1, 4)
+    asm.b("_wcb_sq_vec4")
+    asm.label("_wcb_sq_vec2")
+    asm.cbz(1, "_wcb_sq_fold")
     asm.ldr_q_post(0, 0, 16)   # w
     asm.ldr_q_post(1, 16, 16)  # a
     asm.fmul_2d(0, 0, 1)       # qsi = w * a
@@ -2151,8 +2427,8 @@ def emit_stage5_wcb(asm: Arm64Asm) -> None:
         asm.ldr_q_post(2, ureg, 16)
         asm.fmls_2d(0, 2, 8 + idx)
     asm.fmla_2d(14, 0, 0)
-    asm.sub_imm(1, 1, 2)
-    asm.cbnz(1, "_wcb_sq_vec")
+    asm.label("_wcb_sq_fold")
+    asm.fadd_2d(14, 14, 13)
 
     asm.faddp_d(14, 14)
     asm.ldr_d(0, 20, S_DOF_M1)
@@ -2287,11 +2563,12 @@ def build_smartmeter_binary(out_path: pathlib.Path = OUT_BIN) -> dict:
     asm.mov(0, 21)
     asm.movz(1, 64)
     asm.bl("_read_file_private")
-    # Returns: x0=raw_ptr, x1=file_size, x2=in_dev, x3=in_ino
+    # Returns: x0=raw_ptr, x1=file_size, x2=in_dev, x3=in_ino, x4=in_fd (kept open!)
     asm.mov(23, 0)  # raw_ptr
     asm.mov(24, 1)  # file_size
     asm.mov(25, 2)  # in_dev
     asm.mov(26, 3)  # in_ino
+    asm.mov(27, 4)  # in_fd (kept open until after output alias check & write!)
 
     # 2. Validate SMTR header
     asm.ldr_w(0, 23, 0)
@@ -2405,6 +2682,14 @@ def build_smartmeter_binary(out_path: pathlib.Path = OUT_BIN) -> dict:
     asm.stp_pre(0, 2, SP, -16)  # g_pad, t_pad
     asm.stp_pre(4, 6, SP, -16)  # T_s, G_s
     emit_mmap_anon(asm, 7, 20, err_code=6)  # x20 = S_BASE!
+    # Pre-touch entire arena at 4 KiB stride symmetrically outside the hardware timer
+    asm.mov(1, 20)
+    asm.add(3, 20, 7)
+    asm.label("_pretouch_arena")
+    asm.str(31, 1, 0)  # XZR = 0
+    asm.add_imm(1, 1, 1, shift12=True)
+    asm.cmp(1, 3)
+    asm.b_cond("lo", "_pretouch_arena")
     asm.ldp_post(4, 6, SP, 16)
     asm.ldp_post(0, 2, SP, 16)
     asm.ldp_post(15, 16, SP, 16)
@@ -2417,6 +2702,7 @@ def build_smartmeter_binary(out_path: pathlib.Path = OUT_BIN) -> dict:
     asm.str(24, 20, S_FILE_SIZE)
     asm.str(25, 20, S_IN_DEV)
     asm.str(26, 20, S_IN_INO)
+    asm.str(27, 20, S_IN_FD)
     asm.str(22, 20, S_OUT_PATH)
     asm.str(9, 20, S_G)
     asm.str(10, 20, S_T)
@@ -2699,12 +2985,13 @@ def build_smartmeter_binary(out_path: pathlib.Path = OUT_BIN) -> dict:
     asm.cmp_imm(0, 368)
     asm.b_cond("lo", "_val_out_f64")
 
-    # Zero-TOCTOU output write: open WITHOUT O_TRUNC + fstat64 alias check + ftruncate + write
+    # Zero-TOCTOU output write: open WITHOUT O_TRUNC + fstat64 alias check + ftruncate + write + checked close
     asm.ldr(0, 20, S_OUT_PATH)
     asm.mov(1, 24)
     asm.mov_imm64(2, OUT_TOTAL_BYTES)
     asm.ldr(3, 20, S_IN_DEV)
     asm.ldr(4, 20, S_IN_INO)
+    asm.ldr(5, 20, S_IN_FD)
     asm.bl("_write_file_safe")
 
     # Print clean telemetry to stdout

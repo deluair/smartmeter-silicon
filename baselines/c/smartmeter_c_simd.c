@@ -104,40 +104,92 @@ static inline uint64_t splitmix64_next(uint64_t *state) {
     return z ^ (z >> 31);
 }
 
+static inline __attribute__((always_inline)) double scalar_estrin_log(double x) {
+    uint64_t xi;
+    memcpy(&xi, &x, sizeof(xi));
+    int64_t sub_adj = 0;
+    if ((xi & 0x7FF0000000000000ULL) == 0ULL) {
+        x *= 18014398509481984.0; /* 2^54 subnormal scaling */
+        memcpy(&xi, &x, sizeof(xi));
+        sub_adj = 54;
+    }
+    int64_t e = (int64_t)(xi >> 52) - 1023 - sub_adj;
+    uint64_t mi = (xi & 0x000FFFFFFFFFFFFFULL) | 0x3FF0000000000000ULL;
+    double m;
+    memcpy(&m, &mi, sizeof(m));
+    if (m > 1.41421356237309504880) {
+        m *= 0.5;
+        e += 1;
+    }
+    double u = (m - 1.0) / (m + 1.0);
+    double u2 = u * u;
+    double u4 = u2 * u2;
+    double u8 = u4 * u4;
+
+    double p0 = fma(1.0 / 3.0, u2, 1.0);
+    double p1 = fma(1.0 / 7.0, u2, 1.0 / 5.0);
+    double p2 = fma(1.0 / 11.0, u2, 1.0 / 9.0);
+    double p3 = fma(1.0 / 15.0, u2, 1.0 / 13.0);
+
+    double q0 = fma(p1, u4, p0);
+    double q1 = fma(p3, u4, p2);
+    q1 = fma(1.0 / 17.0, u8, q1);
+    double p = fma(q1, u8, q0);
+
+    return fma((double)e, 0.69314718055994530942, (u + u) * p);
+}
+
+static void pretouch_pages(void *ptr, size_t nbytes) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t off = 0; off < nbytes; off += 4096) {
+        p[off] = 0;
+    }
+}
+
 #if defined(__aarch64__)
-static inline float64x2_t neon_log_f64x2(float64x2_t x) {
+static inline __attribute__((always_inline)) float64x2_t neon_log_f64x2(float64x2_t x) {
+    const uint64x2_t exp_mask = vdupq_n_u64(0x7FF0000000000000ULL);
     const uint64x2_t mant_mask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
     const uint64x2_t one_exp = vdupq_n_u64(0x3FF0000000000000ULL);
+    const uint64x2_t zero_u = vdupq_n_u64(0ULL);
     const int64x2_t bias = vdupq_n_s64(1023);
-    const int64x2_t one_i = vdupq_n_s64(1);
+    const uint64x2_t sub54_u = vdupq_n_u64(54ULL);
+    const float64x2_t two54 = vdupq_n_f64(18014398509481984.0); /* 2^54 */
     const float64x2_t sqrt2 = vdupq_n_f64(1.41421356237309504880);
     const float64x2_t half = vdupq_n_f64(0.5);
     const float64x2_t one = vdupq_n_f64(1.0);
-    const float64x2_t two = vdupq_n_f64(2.0);
     const float64x2_t ln2 = vdupq_n_f64(0.69314718055994530942);
 
+    /* Branchless 2^54 subnormal scaling */
     uint64x2_t xi = vreinterpretq_u64_f64(x);
-    int64x2_t e = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xi, 52)), bias);
-    float64x2_t m = vreinterpretq_f64_u64(vorrq_u64(vandq_u64(xi, mant_mask), one_exp));
+    uint64x2_t is_sub = vceqq_u64(vandq_u64(xi, exp_mask), zero_u);
+    float64x2_t x_norm = vbslq_f64(is_sub, vmulq_f64(x, two54), x);
+    uint64x2_t xni = vreinterpretq_u64_f64(x_norm);
+
+    int64x2_t e = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xni, 52)), bias);
+    e = vsubq_s64(e, vreinterpretq_s64_u64(vandq_u64(is_sub, sub54_u)));
+    float64x2_t m = vreinterpretq_f64_u64(vorrq_u64(vandq_u64(xni, mant_mask), one_exp));
 
     uint64x2_t gt = vcgtq_f64(m, sqrt2);
     m = vbslq_f64(gt, vmulq_f64(m, half), m);
-    e = vbslq_s64(gt, vaddq_s64(e, one_i), e);
+    e = vsubq_s64(e, vreinterpretq_s64_u64(gt)); /* gt is -1 when true, 0 when false */
 
     float64x2_t u = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
     float64x2_t u2 = vmulq_f64(u, u);
+    float64x2_t u4 = vmulq_f64(u2, u2);
+    float64x2_t u8 = vmulq_f64(u4, u4);
 
-    float64x2_t p = vdupq_n_f64(1.0 / 17.0);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 15.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 11.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), p, u2);
-    p = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), p, u2);
-    p = vfmaq_f64(one, p, u2);
+    float64x2_t p0 = vfmaq_f64(one, vdupq_n_f64(1.0 / 3.0), u2);
+    float64x2_t p1 = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), vdupq_n_f64(1.0 / 7.0), u2);
+    float64x2_t p2 = vfmaq_f64(vdupq_n_f64(1.0 / 9.0), vdupq_n_f64(1.0 / 11.0), u2);
+    float64x2_t p3 = vfmaq_f64(vdupq_n_f64(1.0 / 13.0), vdupq_n_f64(1.0 / 15.0), u2);
 
-    float64x2_t log_m = vmulq_f64(vmulq_f64(two, u), p);
+    float64x2_t q0 = vfmaq_f64(p0, p1, u4);
+    float64x2_t q1 = vfmaq_f64(p2, p3, u4);
+    q1 = vfmaq_f64(q1, vdupq_n_f64(1.0 / 17.0), u8);
+    float64x2_t p = vfmaq_f64(q0, q1, u8);
+
+    float64x2_t log_m = vmulq_f64(vaddq_f64(u, u), p);
     return vfmaq_f64(log_m, vcvtq_f64_s64(e), ln2);
 }
 #endif
@@ -238,7 +290,7 @@ int main(int argc, char **argv) {
         }
         got += (size_t)n;
     }
-    close(in_fd);
+    /* Keep in_fd open until AFTER output fstat alias check + write + close(out_fd)! */
 
     SmtrHeader hdr;
     memcpy(&hdr, raw, sizeof(hdr));
@@ -381,9 +433,37 @@ int main(int argc, char **argv) {
         !b_y_soa || !Q_g || !P_Q || !P_QQ || !G_all || !h_log_all || !h_kwh_all ||
         !xx_p_all || !xy_log_p_all || !xy_kwh_p_all || !diurnal_xx || !diurnal_xy_log ||
         !diurnal_xy_kwh || !w_buf || !s0_soa || !u_soa || !a_wcb || !u_m2 || !sum_Q_i) {
+        close(in_fd);
         free(raw);
         return 6;
     }
+
+    /* Pre-touch scratch & output pages symmetrically outside the timed compute region */
+    pretouch_pages(y_log, sizeof(double) * (N + 2));
+    pretouch_pages(Z_t, sizeof(double) * 6ULL * T_s);
+    pretouch_pages(S_i, sizeof(double) * 8ULL * G);
+    pretouch_pages(R_t, sizeof(double) * 8ULL * T);
+    pretouch_pages(R_y_log, sizeof(double) * T_s);
+    pretouch_pages(R_y_kwh, sizeof(double) * T_s);
+    pretouch_pages(a, sizeof(double) * 8ULL * G);
+    pretouch_pages(b, sizeof(double) * 8ULL * T);
+    pretouch_pages(diff_t, sizeof(double) * 8ULL * ((size_t)T + 1));
+    pretouch_pages(Pb, sizeof(double) * 8ULL * ((size_t)T + 1));
+    pretouch_pages(A_b, sizeof(double) * 8ULL * G);
+    pretouch_pages(b_y_soa, sizeof(double) * 2ULL * T_s);
+    pretouch_pages(Q_g, sizeof(double) * 2ULL * 6ULL * T_s);
+    pretouch_pages(P_Q, sizeof(double) * 2ULL * 5ULL * ((size_t)T + 1));
+    pretouch_pages(P_QQ, sizeof(double) * 2ULL * 15ULL * ((size_t)T + 1));
+    pretouch_pages(G_all, sizeof(double) * 15ULL * G);
+    pretouch_pages(h_log_all, sizeof(double) * 5ULL * G);
+    pretouch_pages(h_kwh_all, sizeof(double) * 5ULL * G);
+    pretouch_pages(diurnal_xx, sizeof(double) * 48ULL * G);
+    pretouch_pages(diurnal_xy_log, sizeof(double) * 48ULL * G);
+    pretouch_pages(diurnal_xy_kwh, sizeof(double) * 48ULL * G);
+    pretouch_pages(s0_soa, sizeof(double) * 8ULL * 5ULL * G_s);
+    pretouch_pages(u_soa, sizeof(double) * 8ULL * 5ULL * G_s);
+    pretouch_pages(a_wcb, sizeof(double) * 10ULL * G_s);
+    pretouch_pages(sum_Q_i, sizeof(double) * 5ULL * G);
 
     uint64_t t_start_ticks = read_ticks();
     uint64_t freq_hz = read_cntfrq();
@@ -483,12 +563,6 @@ int main(int argc, char **argv) {
             uint32_t t = ts + k;
             vst1q_f64(R_y_log + t, vaddq_f64(vld1q_f64(R_y_log + t), yl));
             vst1q_f64(R_y_kwh + t, vaddq_f64(vld1q_f64(R_y_kwh + t), v));
-
-            uint8_t h0 = t_hod[t], h1 = t_hod[t + 1];
-            sum_kwh_hod[h0] += vgetq_lane_f64(v, 0);
-            cnt_hod[h0] += 1;
-            sum_kwh_hod[h1] += vgetq_lane_f64(v, 1);
-            cnt_hod[h1] += 1;
         }
         double s_log = vaddvq_f64(acc_log);
         double s_kwh = vaddvq_f64(acc_kwh);
@@ -497,18 +571,18 @@ int main(int argc, char **argv) {
 #endif
         for (; k < tl; k++) {
             double v = kp[k];
-            if (!is_finite_f64(v) || v < 0.0) return 7;
+            if (!is_finite_f64(v) || v < 0.0) {
+                close(in_fd);
+                return 7;
+            }
             if (v == 0.0) zero_cnt++;
-            double yl = log(v + c_off);
+            double yl = scalar_estrin_log(v + c_off);
             yp[k] = yl;
             s_log += yl;
             s_kwh += v;
             uint32_t t = ts + k;
             R_y_log[t] += yl;
             R_y_kwh[t] += v;
-            uint8_t h = t_hod[t];
-            sum_kwh_hod[h] += v;
-            cnt_hod[h] += 1;
         }
         S_i[(size_t)hh * 8 + 0] += s_log;
         S_i[(size_t)hh * 8 + 1] += s_kwh;
@@ -518,10 +592,14 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < T; t++) {
         R_t[(size_t)t * 8 + 0] = R_y_log[t];
         R_t[(size_t)t * 8 + 1] = R_y_kwh[t];
+        uint8_t h = t_hod[t];
+        sum_kwh_hod[h] += R_y_kwh[t];
+        cnt_hod[h] += (uint64_t)m_t[t];
     }
 
     /* ---------------- Stage 2: Exact Run-MAP TWFE (4x NEON .2d) ---------------- */
     double map_final_max_da = 0.0;
+    double shift[8] = {0};
     for (uint32_t it = 0; it < max_map; it++) {
         memset(diff_t, 0, sizeof(double) * 8ULL * ((size_t)T + 1));
         for (uint32_t r = 0; r < R; r++) {
@@ -584,7 +662,6 @@ int main(int argc, char **argv) {
             for (int c = 0; c < 8; c++) ab[c] += pe[c] - ps[c];
 #endif
         }
-        double shift[8];
         for (int c = 0; c < 8; c++) shift[c] = inv_n[0] * (S_i[c] - A_b[c]);
         double max_da = 0.0;
         for (uint32_t i = 0; i < G; i++) {
@@ -599,7 +676,10 @@ int main(int argc, char **argv) {
                 ai[c] = nv;
             }
         }
+        map_final_max_da = max_da;
+    }
 #if defined(__aarch64__)
+    {
         float64x2_t sh0 = vld1q_f64(shift + 0), sh1 = vld1q_f64(shift + 2);
         float64x2_t sh2 = vld1q_f64(shift + 4), sh3 = vld1q_f64(shift + 6);
         for (uint32_t t = 0; t < T; t++) {
@@ -611,15 +691,14 @@ int main(int argc, char **argv) {
                 vst1q_f64(bt + 6, vaddq_f64(vld1q_f64(bt + 6), sh3));
             }
         }
-#else
-        for (uint32_t t = 0; t < T; t++) {
-            if (m_t[t] > 0.0) {
-                for (int c = 0; c < 8; c++) b[(size_t)t * 8 + c] += shift[c];
-            }
-        }
-#endif
-        map_final_max_da = max_da;
     }
+#else
+    for (uint32_t t = 0; t < T; t++) {
+        if (m_t[t] > 0.0) {
+            for (int c = 0; c < 8; c++) b[(size_t)t * 8 + c] += shift[c];
+        }
+    }
+#endif
 
     for (uint32_t t = 0; t < T; t++) {
         b_y_soa[0 * T_s + t] = b[(size_t)t * 8 + 0];
@@ -1092,26 +1171,38 @@ int main(int argc, char **argv) {
     }
 
     int out_fd = open(argv[2], O_WRONLY | O_CREAT, 0644);
-    if (out_fd < 0) return 4;
+    if (out_fd < 0) {
+        (void)close(in_fd);
+        return 4;
+    }
     struct stat st_out;
     if (fstat(out_fd, &st_out) != 0 || (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino)) {
-        close(out_fd);
+        (void)close(out_fd);
+        (void)close(in_fd);
         return 4;
     }
     if (ftruncate(out_fd, 0) != 0) {
-        close(out_fd);
+        (void)close(out_fd);
+        (void)close(in_fd);
         return 5;
     }
     size_t sent = 0;
     while (sent < sizeof(out_buf)) {
         ssize_t nw = write(out_fd, out_buf + sent, sizeof(out_buf) - sent);
         if (nw <= 0) {
-            close(out_fd);
+            (void)close(out_fd);
+            (void)close(in_fd);
             return 5;
         }
         sent += (size_t)nw;
     }
-    close(out_fd);
+    if (close(out_fd) != 0) {
+        (void)close(in_fd);
+        return 5;
+    }
+    if (close(in_fd) != 0) {
+        return 2;
+    }
 
     printf("elapsed_ticks=%llu cntfrq_hz=%llu elapsed_ns=%llu eta_kwh=%.9f eta_log=%.9f\n",
            (unsigned long long)elapsed_ticks, (unsigned long long)freq_hz,

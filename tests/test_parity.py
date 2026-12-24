@@ -6,6 +6,8 @@ import hashlib
 import math
 import os
 import pathlib
+import resource
+import signal
 import struct
 import subprocess
 
@@ -13,6 +15,9 @@ import numpy as np
 import pytest
 
 from baselines.python.oracle_smartmeter import HEADER_FMT, read_smto, run_oracle
+from silicon.arm64 import Arm64Asm
+from silicon.macho import emit_macho_arm64
+from silicon.runtime_helpers import emit_exit, emit_mmap_anon
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARM_BIN = REPO_ROOT / "dist" / "smartmeter_arm64"
@@ -266,6 +271,20 @@ def test_adversarial_deterministic_exit_codes(bin_path: pathlib.Path, tmp_path: 
     bad_dir_out = tmp_path / "no_such_dir" / "out.bin"
     assert subprocess.run([str(bin_path), str(base_in), str(bad_dir_out)], timeout=10).returncode == 4
 
+    # Exit 5: write failure via RLIMIT_FSIZE=0 with SIGXFSZ ignored
+    def _limit_fsize_zero() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+    fsize_out = tmp_path / "fsize_out.bin"
+    rc5 = subprocess.run(
+        [str(bin_path), str(base_in), str(fsize_out)],
+        preexec_fn=_limit_fsize_zero,
+        capture_output=True,
+        timeout=10,
+    ).returncode
+    assert rc5 == 5, f"{bin_path.name} expected rc=5 on RLIMIT_FSIZE=0 write error, got {rc5}"
+
     # Exit 7: strict finiteness (NaN, +Inf, -Inf) and domain (< 0, c <= 0)
     for name, off, val in (
         ("kwh_nan", info["kwh_off"] + 16, float("nan")),
@@ -299,3 +318,58 @@ def test_odd_G_and_odd_run_lengths(tmp_path: pathlib.Path) -> None:
         res = read_smto(out_p)
         diff, key = _max_abs_diff(oracle, res)
         assert diff < 1e-11, f"{bpath.name} odd-size mismatch {diff:.3e} on {key}"
+
+
+def test_subnormal_log_offset_c_regression(tmp_path: pathlib.Path) -> None:
+    """Regression test: positive subnormal c = 2^-1074 on real LCL sample matches Oracle (~-29.331065)."""
+    c_sub = math.ldexp(1.0, -1074)
+    raw = bytearray(SAMPLE_BIN.read_bytes())
+    struct.pack_into("<d", raw, 40, c_sub)
+    sub_in = tmp_path / "lcl_sample_subnormal.bin"
+    sub_in.write_bytes(raw)
+
+    oracle = run_oracle(sub_in)
+    assert abs(oracle["mean_y_log"] - (-29.331065)) < 1e-5
+
+    for bpath in ALL_BINS:
+        out_p = tmp_path / f"sub_{bpath.name}.bin"
+        proc = subprocess.run([str(bpath), str(sub_in), str(out_p)], capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, f"{bpath.name} failed on subnormal c: rc={proc.returncode}"
+        res = read_smto(out_p)
+        assert abs(res["mean_y_log"] - oracle["mean_y_log"]) < 1e-11, (
+            f"{bpath.name} subnormal mean_y_log={res['mean_y_log']:.6f} != oracle {oracle['mean_y_log']:.6f}"
+        )
+        # V_log entries scale with (ln(2^-1074))^2 ~ 5.5e5; normalize by field scale
+        for k in oracle:
+            if k in SKIP_KEYS:
+                continue
+            va = np.asarray(oracle[k], dtype=np.float64)
+            vb = np.asarray(res[k], dtype=np.float64)
+            scale = max(float(np.max(np.abs(va))), 1.0)
+            rel = float(np.max(np.abs(va - vb))) / scale
+            assert rel < 1e-11, f"{bpath.name} subnormal rel diff {rel:.3e} on {k}"
+
+
+def test_exit_code_6_mmap_failure_and_handler(tmp_path: pathlib.Path) -> None:
+    """Verify real XNU SYS_mmap ENOMEM returns exit code 6 and all SYS_mmap calls in dist/smartmeter_arm64 guard rc=6."""
+    # 1. Execute standalone Mach-O harness calling emit_mmap_anon with impossible 1 EiB size -> XNU ENOMEM -> rc=6
+    asm = Arm64Asm()
+    asm.label("_main")
+    asm.mov_imm64(1, 1 << 60)
+    emit_mmap_anon(asm, 1, 2, err_code=6)
+    emit_exit(asm, 0)
+    code_bytes, code_len = asm.assemble()
+    probe_bin = tmp_path / "probe_mmap_oom"
+    emit_macho_arm64(code_bytes, code_len, probe_bin, identifier="probe_mmap_oom")
+    rc = subprocess.run([str(probe_bin)], capture_output=True, timeout=10).returncode
+    assert rc == 6, f"Expected XNU SYS_mmap failure rc=6, got {rc}"
+
+    # 2. Verify every SYS_mmap (0xc5 = 197) trap in dist/smartmeter_arm64 is guarded by b.cc -> exit(6)
+    otool = subprocess.check_output(["otool", "-tvj", str(ARM_BIN)], text=True, timeout=10)
+    lines = [ln for ln in otool.splitlines() if ln.startswith("0000")]
+    mmap_indices = [i for i, ln in enumerate(lines) if "mov\tx16, #0xc5" in ln]
+    assert len(mmap_indices) == 2, f"Expected 2 SYS_mmap sites (private read + arena), got {len(mmap_indices)}"
+    for idx in mmap_indices:
+        window = "\n".join(lines[idx : idx + 7])
+        assert "svc\t#0x80" in window and ("b.lo" in window or "b.cc" in window)
+        assert "mov\tx0, #0x6" in window and "mov\tx16, #0x1" in window

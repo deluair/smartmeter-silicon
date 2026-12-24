@@ -14,9 +14,11 @@ Deterministic Outputs:
   - data/manifest.json       (SHA-256 + byte-size pins for all outputs & source ZIP entries)
 
 Usage:
-  python3 scripts/fetch_data.py --verify    # Read-only SHA-256 verification (default in verify.sh)
-  python3 scripts/fetch_data.py             # Download from London Datastore & build sample + full binaries
-  python3 scripts/fetch_data.py --full      # Ensure full 32M+ row benchmark binary is present & verified
+  python3 scripts/fetch_data.py --verify        # Read-only exact-set SHA-256 verification (default in verify.sh)
+  python3 scripts/fetch_data.py --verify --full # Require full 32.8M-row panel present & verified
+  python3 scripts/fetch_data.py                 # Download & build sample + full binaries (checks committed pins)
+  python3 scripts/fetch_data.py --full          # Same as default: build & verify sample + full binaries
+  python3 scripts/fetch_data.py --repin         # Explicitly update data/manifest.json pins after rebuilding
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ import numpy as np
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
+REQUIRED_COMMITTED_FILES = ("data/tariffs_2013.csv", "data/lcl_sample.bin")
+OPTIONAL_BENCHMARK_FILES = ("data/lcl_panel_full.bin",)
+EXPECTED_MANIFEST_FILES = set(REQUIRED_COMMITTED_FILES) | set(OPTIONAL_BENCHMARK_FILES)
 
 TARIFFS_URL = (
     "https://data.london.gov.uk/download/vqm0d/"
@@ -374,8 +379,11 @@ def pack_smtr_binary(
     }
 
 
-def fetch_and_build(build_full: bool = True) -> None:
+def fetch_and_build(build_full: bool = True, repin: bool = False) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    existing_manifest: dict | None = None
+    if MANIFEST_PATH.exists():
+        existing_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     cache_dir = pathlib.Path(tempfile.gettempdir()) / "smartmeter_silicon_lcl_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -508,9 +516,9 @@ def fetch_and_build(build_full: bool = True) -> None:
 
     manifest = {
         "dataset": "UK Power Networks — Low Carbon London Smart Meter Energy Consumption Data in London Households",
-        "license": "Open Government Licence / CC-BY 4.0 (London Datastore / UK Power Networks)",
+        "license": "Creative Commons Attribution (CC-BY) — London Datastore / UK Power Networks",
         "identification_note": (
-            "Low Carbon London dToU enrollment was opt-in / recruited (not a blind RCT). "
+            "Low Carbon London dToU enrollment was opt-in / recruited (not a blind RCT, UKPN Report A3). "
             "Using 2012 (flat 14.228 p/kWh for both groups) as pre-period and 2013 (dToU 67.20/11.76/3.99 p/kWh "
             "vs Std 14.228 p/kWh) gives a Two-Way Fixed-Effects Difference-in-Differences (TWFE-DiD) design "
             "with explicit 2012 calendar-matched pre-trend placebo tests."
@@ -557,36 +565,88 @@ def fetch_and_build(build_full: bool = True) -> None:
             "rebuild_command": "python3 scripts/fetch_data.py",
             **full_info,
         }
+    elif existing_manifest is not None and "data/lcl_panel_full.bin" in existing_manifest.get("files", {}):
+        # Preserve existing full-panel pin when running --sample-only
+        manifest["files"]["data/lcl_panel_full.bin"] = existing_manifest["files"]["data/lcl_panel_full.bin"]
+
+    if existing_manifest is not None and not repin:
+        # Compare rebuilt outputs against committed pins; never silently re-pin!
+        old_files = existing_manifest.get("files", {})
+        checked = ["data/tariffs_2013.csv", "data/lcl_sample.bin"]
+        if full_info is not None:
+            checked.append("data/lcl_panel_full.bin")
+        for rel in checked:
+            old_m = old_files.get(rel)
+            new_m = manifest["files"][rel]
+            if old_m is None or old_m.get("bytes") != new_m["bytes"] or old_m.get("sha256") != new_m["sha256"]:
+                print(
+                    f"ERROR: Rebuilt {rel} diverged from committed manifest pin "
+                    f"(expected {old_m.get('sha256') if old_m else 'MISSING'} / {old_m.get('bytes') if old_m else 0} B, "
+                    f"got {new_m['sha256']} / {new_m['bytes']} B). "
+                    "Pass --repin to intentionally update data/manifest.json.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+        print(f"Rebuilt outputs match committed pins in {MANIFEST_PATH} (unchanged; pass --repin to rewrite).")
+        return
 
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {MANIFEST_PATH}")
 
 
-def verify_manifest() -> int:
-    """Read-only SHA-256 and size verification against data/manifest.json."""
+def verify_manifest(require_full: bool = False) -> int:
+    """Read-only exact-set fail-closed SHA-256 and size verification against data/manifest.json."""
     if not MANIFEST_PATH.exists():
         print(f"ERROR: Missing {MANIFEST_PATH}", file=sys.stderr)
         return 1
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    files = manifest["files"]
-    for rel in ("data/tariffs_2013.csv", "data/lcl_sample.bin"):
-        if rel not in files:
-            print(f"ERROR: Missing required manifest entry {rel}", file=sys.stderr)
+    files = manifest.get("files")
+    if not isinstance(files, dict):
+        print("ERROR: Manifest missing valid 'files' mapping", file=sys.stderr)
+        return 1
+
+    actual_keys = set(files.keys())
+    if actual_keys != EXPECTED_MANIFEST_FILES:
+        missing = sorted(EXPECTED_MANIFEST_FILES - actual_keys)
+        extra = sorted(actual_keys - EXPECTED_MANIFEST_FILES)
+        print(
+            f"ERROR: Manifest file set must exactly match {sorted(EXPECTED_MANIFEST_FILES)} "
+            f"(missing={missing}, unexpected={extra})",
+            file=sys.stderr,
+        )
+        return 1
+
+    for rel in sorted(EXPECTED_MANIFEST_FILES):
+        meta = files[rel]
+        if not isinstance(meta, dict):
+            print(f"ERROR: Invalid manifest entry for {rel}", file=sys.stderr)
+            return 1
+        expected_bytes = meta.get("bytes")
+        expected_sha = meta.get("sha256")
+        if not isinstance(expected_bytes, int) or expected_bytes <= 0 or not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            print(f"ERROR: Malformed bytes/sha256 pin for {rel}", file=sys.stderr)
             return 1
 
-    for rel, meta in files.items():
+        is_required = rel in REQUIRED_COMMITTED_FILES
+        if is_required and meta.get("committed") is not True:
+            print(f"ERROR: Required file {rel} must have committed=true in manifest", file=sys.stderr)
+            return 1
+        if not is_required and meta.get("committed") is not False:
+            print(f"ERROR: Optional large binary {rel} must have committed=false in manifest", file=sys.stderr)
+            return 1
+
         p = REPO_ROOT / rel
         if not p.exists():
-            if meta.get("committed", True):
-                print(f"ERROR: Missing committed file {rel}", file=sys.stderr)
+            if is_required or require_full:
+                print(f"ERROR: Missing required file {rel}", file=sys.stderr)
                 return 1
             print(f"  NOTE {rel}: optional large benchmark binary not present locally (run: python3 scripts/fetch_data.py)")
             continue
         actual_bytes = p.stat().st_size
         actual_sha = sha256_file(p)
-        if actual_bytes != meta["bytes"] or actual_sha != meta["sha256"]:
+        if actual_bytes != expected_bytes or actual_sha != expected_sha:
             print(
-                f"ERROR: Integrity mismatch for {rel}: expected {meta['sha256']} ({meta['bytes']} B), "
+                f"ERROR: Integrity mismatch for {rel}: expected {expected_sha} ({expected_bytes} B), "
                 f"got {actual_sha} ({actual_bytes} B)",
                 file=sys.stderr,
             )
@@ -597,13 +657,17 @@ def verify_manifest() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fetch, build, and verify Low Carbon London smart-meter panel binaries.")
-    ap.add_argument("--verify", action="store_true", help="Read-only SHA-256 verification against data/manifest.json")
-    ap.add_argument("--sample-only", action="store_true", help="Build only the committed sample binary")
+    ap.add_argument("--verify", action="store_true", help="Read-only exact-set SHA-256 verification against data/manifest.json")
+    ap.add_argument("--full", action="store_true", help="Ensure full 32.8M-row panel binary is built and verified (fails --verify if absent)")
+    ap.add_argument("--sample-only", action="store_true", help="Build only the committed sample binary (preserves full-panel pin)")
+    ap.add_argument("--repin", action="store_true", help="Explicitly allow updating data/manifest.json pins after rebuild")
     args = ap.parse_args()
+    if args.full and args.sample_only:
+        ap.error("--full and --sample-only are mutually exclusive")
     if args.verify:
-        return verify_manifest()
-    fetch_and_build(build_full=not args.sample_only)
-    return verify_manifest()
+        return verify_manifest(require_full=args.full)
+    fetch_and_build(build_full=not args.sample_only, repin=args.repin)
+    return verify_manifest(require_full=not args.sample_only)
 
 
 if __name__ == "__main__":

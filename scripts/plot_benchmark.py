@@ -73,7 +73,7 @@ def build_benchmark_png(bench: dict) -> None:
         f"UK Power Networks Low Carbon London (2012-2013)  •  G = {w_full['G_households']:,} Households  •  "
         f"T = {w_full['T_half_hours']:,} Half-Hours  •  N = {w_full['N_observations']:,} Readings  •  "
         f"B = {w_full['B_wcb_draws']:,} WCB Draws  •  {cpu}  •  "
-        f"{b_info['total_bytes']:,} B zero-libc Mach-O ({b_info['neon_2d_opcode_count']} NEON .2d opcodes)",
+        f"{b_info['total_bytes']:,} B zero-symbol Mach-O ({b_info['neon_2d_opcode_count']} NEON .2d opcodes)",
         color=MUTED,
         fontsize=9.1,
         ha="left",
@@ -89,22 +89,25 @@ def build_benchmark_png(bench: dict) -> None:
 
     ax_a.axhline(0.0, color=MUTED, lw=0.9, ls="--", alpha=0.7)
     ax_a.fill_between(hours, d_eta - 1.96 * d_se, d_eta + 1.96 * d_se, color=CYAN, alpha=0.22, label="95% Household-Clustered CI")
-    ax_a.plot(hours, d_eta, color=CYAN, lw=2.3, label="Diurnal Price Response η(h) (Wh/hh per log-pt)")
+    ax_a.plot(hours, d_eta, color=CYAN, lw=2.3, label="Residual Slope η(h) (Wh/hh per log-pt)")
     ax_a.axvspan(17.0, 22.5, color=ROSE, alpha=0.08, label="Evening High-Tariff Window (17:00-22:30)")
 
     ax_a2 = ax_a.twinx()
-    ax_a2.plot(hours, d_mean, color=AMBER, lw=1.6, ls=":", alpha=0.9, label="Mean Half-Hourly Load (Wh/hh, right axis)")
-    ax_a2.set_ylabel("Mean Load (Wh / half-hour)", color=AMBER, fontsize=8.8, parse_math=False)
+    ax_a2.plot(hours, d_mean, color=AMBER, lw=1.6, ls=":", alpha=0.9, label="Pooled Mean Load (Wh/hh, right axis)")
+    ax_a2.set_ylabel("Pooled Mean Load (Wh / half-hour)", color=AMBER, fontsize=8.8, parse_math=False)
     ax_a2.tick_params(axis="y", colors=AMBER, labelsize=8.3)
-    ax_a2.set_ylim(0, max(d_mean) * 1.32)
+    ax_a2.set_ylim(0, max(d_mean) * 1.48)
     for sp in ax_a2.spines.values():
         sp.set_color(GRID)
 
+    lo_a = float(np.min(d_eta - 1.96 * d_se))
+    hi_a = float(np.max(d_eta + 1.96 * d_se))
+    ax_a.set_ylim(lo_a - 14.0, hi_a + 10.0)
     ax_a.set_xlim(0, 23.5)
     ax_a.set_xticks([0, 4, 8, 12, 16, 20, 23.5])
     ax_a.set_xticklabels(["00:00", "04:00", "08:00", "12:00", "16:00", "20:00", "23:30"])
     ax_a.set_title(
-        "A. 48-Slot Diurnal Demand Response η(h) & Half-Hourly Load Profile",
+        "A. 48-Slot Descriptive Diurnal Residual Decomposition & Pooled Load",
         color=TEXT,
         fontsize=10.3,
         fontweight="bold",
@@ -113,7 +116,7 @@ def build_benchmark_png(bench: dict) -> None:
         parse_math=False,
     )
     ax_a.set_xlabel("Half-Hour of Day (London UTC/GMT)", color=MUTED, fontsize=8.8, parse_math=False)
-    ax_a.set_ylabel("Response to ln(P) (Wh / half-hour)", color=CYAN, fontsize=8.8, parse_math=False)
+    ax_a.set_ylabel("Residual Slope to ln(P) (Wh / half-hour)", color=CYAN, fontsize=8.8, parse_math=False)
     ax_a.grid(True, color=GRID, lw=0.6, alpha=0.8)
     ax_a.tick_params(colors=MUTED, labelsize=8.3)
     for sp in ax_a.spines.values():
@@ -124,12 +127,13 @@ def build_benchmark_png(bench: dict) -> None:
     leg_a = ax_a.legend(
         h1 + h2,
         l1 + l2,
-        loc="lower left",
+        loc="lower center",
+        ncol=2,
         frameon=True,
         facecolor=BG,
         edgecolor=GRID,
         labelcolor=TEXT,
-        fontsize=7.6,
+        fontsize=7.2,
     )
     for t in leg_a.get_texts():
         t.set_parse_math(False)
@@ -160,10 +164,11 @@ def build_benchmark_png(bench: dict) -> None:
         pct = 100.0 * (v / 1000.0) / econ["mean_kwh"]
         x_txt = v + (1.96 * s + 0.9) if v >= 0 else v - (1.96 * s + 0.9)
         ha = "left" if v >= 0 else "right"
+        p_str = "p<0.001" if wp == 0.0 else f"p={wp:.3f}"
         txt = ax_b.text(
             x_txt,
             idx,
-            f"{v:+.1f} Wh ({pct:+.1f}%)\nWCB p={wp:.3f}",
+            f"{v:+.1f} Wh ({pct:+.1f}%)\nWCB {p_str}",
             color=TEXT,
             fontsize=8.0,
             va="center",
@@ -231,9 +236,9 @@ def build_benchmark_png(bench: dict) -> None:
         lbl.set_parse_math(False)
 
     ax_c.set_title(
-        f"C. Full 32.8M-Row Panel Latency (Log Scale, Interleaved {t_full['arm64_neon']['reps']} Reps)",
+        f"C. Full 32.8M-Row Panel Latency (Log Scale; {t_full['arm64_neon']['reps']} Native Reps, {t_full['python_numpy']['reps']} NumPy Reps)",
         color=TEXT,
-        fontsize=10.3,
+        fontsize=10.0,
         fontweight="bold",
         loc="left",
         pad=8,
@@ -255,13 +260,17 @@ def build_benchmark_png(bench: dict) -> None:
     lo_vals = [s["low_minus_normal_log"] for s in sens]
     lo_ses = [1.96 * s["low_minus_normal_se"] for s in sens]
     plc_vals = [s["placebo_high_log"] for s in sens]
+    plc_ses = [1.96 * s["placebo_high_se"] for s in sens]
 
     w_bar = 0.26
     ax_d.axhline(0.0, color=MUTED, lw=0.9, ls="--", alpha=0.7)
-    ax_d.bar(x_d - w_bar, hi_vals, width=w_bar, yerr=hi_ses, color=ROSE, alpha=0.88, label="2013 High - Normal (log pts)", error_kw={"ecolor": TEXT, "elinewidth": 1.1, "capsize": 3})
-    ax_d.bar(x_d, lo_vals, width=w_bar, yerr=lo_ses, color=EMERALD, alpha=0.88, label="2013 Low - Normal (log pts)", error_kw={"ecolor": TEXT, "elinewidth": 1.1, "capsize": 3})
-    ax_d.bar(x_d + w_bar, plc_vals, width=w_bar, color=ORANGE, alpha=0.80, label="2012 Placebo High (pre-trend diagnostic)")
+    ax_d.bar(x_d - w_bar, hi_vals, width=w_bar, yerr=hi_ses, color=ROSE, alpha=0.88, label="2013 High - Normal (95% CR1 CI)", error_kw={"ecolor": TEXT, "elinewidth": 1.1, "capsize": 3})
+    ax_d.bar(x_d, lo_vals, width=w_bar, yerr=lo_ses, color=EMERALD, alpha=0.88, label="2013 Low - Normal (95% CR1 CI)", error_kw={"ecolor": TEXT, "elinewidth": 1.1, "capsize": 3})
+    ax_d.bar(x_d + w_bar, plc_vals, width=w_bar, yerr=plc_ses, color=ORANGE, alpha=0.82, label="2012 Placebo High (95% CR1 CI)", error_kw={"ecolor": TEXT, "elinewidth": 1.1, "capsize": 3})
 
+    lo_d = min(v - e for v, e in zip(hi_vals, hi_ses))
+    hi_d = max(max(v + e for v, e in zip(lo_vals, lo_ses)), max(v + e for v, e in zip(plc_vals, plc_ses)))
+    ax_d.set_ylim(lo_d - 0.010, hi_d + 0.028)
     ax_d.set_xticks(x_d)
     ax_d.set_xticklabels([f"c = {c:g}" for c in cs], color=TEXT, fontsize=8.6)
     ax_d.set_title(
@@ -279,7 +288,7 @@ def build_benchmark_png(bench: dict) -> None:
     ax_d.tick_params(colors=MUTED, labelsize=8.3)
     for sp in ax_d.spines.values():
         sp.set_color(GRID)
-    leg_d = ax_d.legend(loc="upper right", frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=7.8)
+    leg_d = ax_d.legend(loc="upper right", ncol=1, frameon=True, facecolor=BG, edgecolor=GRID, labelcolor=TEXT, fontsize=7.6)
     for t in leg_d.get_texts():
         t.set_parse_math(False)
 
@@ -289,7 +298,7 @@ def build_benchmark_png(bench: dict) -> None:
     fig.text(
         0.055,
         0.022,
-        f"FP64 Parity (32.8M rows): ARM64 vs NumPy Oracle max_abs = {pa_full['max_abs_err']:.2e} (Class {pa_full['parity_class']})  •  "
+        f"FP64 Parity (32.8M rows, 367 metrics): ARM64 vs NumPy Oracle max_abs = {pa_full['max_abs_err']:.2e} (Class {pa_full['parity_class']})  •  "
         f"ARM64 vs NEON-C max_abs = {pa_simd['max_abs_err']:.2e}  •  "
         f"WCB p-value max_abs = {pa_full['wcb_p_max_abs_err']:.1e}  •  "
         f"SHA-256: {b_info['sha256'][:16]}...",
@@ -347,7 +356,7 @@ def build_header_jpg(bench: dict) -> None:
     ax.text(
         0.88,
         2.15,
-        "Two-Way Fixed-Effects DiD  •  Liang-Zeger Household-Clustered CR1 SEs  •  48-Slot Diurnal Profile  •  Wild Cluster Bootstrap",
+        "Two-Way Fixed-Effects DiD  •  Liang-Zeger Household-Clustered CR1 SEs  •  48-Slot Diurnal Decomposition  •  Wild Cluster Bootstrap",
         color=MUTED,
         fontsize=10.6,
         ha="left",
@@ -362,7 +371,7 @@ def build_header_jpg(bench: dict) -> None:
     pills = [
         (f"{w['N_observations']/1e6:.1f}M REAL LCL ROWS", CYAN),
         (f"{med_ms:.1f} ms ({tput:.0f}M obs/s)", EMERALD),
-        (f"{b_info['total_bytes']:,} B ZERO-LIBC MACH-O", AMBER),
+        (f"{b_info['total_bytes']:,} B ZERO-SYMBOL MACH-O", AMBER),
         (f"{b_info['neon_2d_opcode_count']} NEON .2d OPCODES", VIOLET),
     ]
     px = 0.88

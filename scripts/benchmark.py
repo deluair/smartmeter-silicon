@@ -4,10 +4,10 @@
 Outputs `data/benchmark_results.json` with:
   - Hardware & binary receipts (SHA-256, byte size, instruction & NEON `.2d` opcode counts)
   - Interleaved multi-rep native timings (ARM64+NEON, NEON-C, Scalar-C) + live CNTFRQ_EL0 per binary
-  - Independent single-threaded Python NumPy Oracle timings & exact FP64 parity metrics
+  - Single-threaded Python NumPy reference oracle timings & exact FP64 parity metrics (all 367 metrics)
   - Complete Low Carbon London empirical results (32.8M-row full panel & 971K-row committed sample):
     Model 1a (`ln(kWh+0.01)`), Model 1b (`kWh/hh`), Model 2 (continuous `ln(P)`),
-    Model 3 (48-slot diurnal response profile), 2012 pre-trend placebos,
+    Model 3 (48-slot descriptive diurnal residual decomposition), 2012 pre-trend placebos,
     and `ln(kWh + c)` offset sensitivity sweep (`c in {0.001, 0.01, 0.05, 0.10}`).
 """
 
@@ -199,12 +199,18 @@ def benchmark_panel(
         "vs_c_scalar": timings["c_scalar"]["median_ms"] / arm_med,
         "vs_python_numpy": timings["python_numpy"]["median_ms"] / arm_med,
     }
+    arm_wall = timings["arm64_neon"]["median_wall_ms"]
+    wall_speedups = {
+        "vs_c_neon": timings["c_neon"]["median_wall_ms"] / arm_wall,
+        "vs_c_scalar": timings["c_scalar"]["median_wall_ms"] / arm_wall,
+    }
 
     parity = {
         "arm64_vs_oracle": parity_summary(oracle_res, arm),
         "arm64_vs_c_neon": parity_summary(last_out["c_neon"], arm),
         "arm64_vs_c_scalar": parity_summary(last_out["c_scalar"], arm),
         "c_neon_vs_oracle": parity_summary(oracle_res, last_out["c_neon"]),
+        "c_scalar_vs_oracle": parity_summary(oracle_res, last_out["c_scalar"]),
     }
 
     # Serialize empirical economics results directly from ARM64 output (verified Class A against Oracle)
@@ -279,6 +285,7 @@ def benchmark_panel(
         },
         "timings": timings,
         "speedups": speedups,
+        "wall_speedups": wall_speedups,
         "parity": parity,
         "economics": econ,
     }
@@ -310,6 +317,7 @@ def run_log_offset_sensitivity(in_path: pathlib.Path) -> list[dict]:
                     "low_minus_normal_se": float(res["contrast_se_log"][1]),
                     "low_minus_normal_wcb_p": float(res["wcb_p_log"][1]),
                     "placebo_high_log": float(res["contrasts_log"][2]),
+                    "placebo_high_se": float(res["contrast_se_log"][2]),
                     "placebo_high_t": float(res["contrast_t_log"][2]),
                     "placebo_high_wcb_p": float(res["wcb_p_log"][2]),
                     "eta_log": float(res["eta_log"]),
