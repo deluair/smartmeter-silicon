@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+build/
+.DS_Store
+data/*.tmp
+data/*.xlsx
+data/raw/
+data/lcl_panel_full.bin

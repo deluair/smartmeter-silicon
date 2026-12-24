@@ -1,0 +1,19 @@
+[project]
+name = "smartmeter-silicon"
+version = "1.0.0"
+description = "Household Dynamic Electricity Pricing Elasticity & Demand-Response Two-Way Fixed-Effects Panel Engine with Exact Household-Clustered CR1 Sandwich SEs, 48-Slot Diurnal Profiles, and Rademacher Wild Cluster Bootstrap in Raw Apple Silicon ARM64+NEON"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "Md Deluair Hossen", email = "deluair@users.noreply.github.com" }]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
