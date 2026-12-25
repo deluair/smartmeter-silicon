@@ -4,7 +4,8 @@
  * Compiled with: clang -O3 -mcpu=native -Wall -Wextra -Werror
  *
  * Exact shared algorithm with dist/smartmeter_arm64 and smartmeter_c.c, using explicit
- * ARM64 NEON float64x2_t intrinsics (<arm_neon.h>) under `#if defined(__aarch64__)`.
+ * ARM64 NEON float64x2_t intrinsics (<arm_neon.h>) under `#if defined(__aarch64__)`,
+ * including 4-wide dual-interleaved Stage 1 Pass 1 and 4-wide Stage 3 Pass 2 with restrict.
  */
 
 #include <errno.h>
@@ -193,6 +194,354 @@ static inline __attribute__((always_inline)) float64x2_t neon_log_f64x2(float64x
     return vfmaq_f64(log_m, vcvtq_f64_s64(e), ln2);
 }
 #endif
+
+static __attribute__((noinline)) int stage1_pass1_4w(
+    uint32_t R,
+    double c_off,
+    const SmtrRun *restrict runs,
+    const double *restrict kwh,
+    double *restrict y_log,
+    double *restrict R_y_log,
+    double *restrict R_y_kwh,
+    double *restrict S_i,
+    uint64_t *restrict zero_cnt_out,
+    double *restrict total_y_log_out,
+    double *restrict total_kwh_out
+) {
+    uint64_t zero_cnt = 0;
+    double total_kwh = 0.0, total_y_log = 0.0;
+
+#if defined(__aarch64__)
+    const uint64x2_t exp_mask = vdupq_n_u64(0x7FF0000000000000ULL);
+    const uint64x2_t mant_mask = vdupq_n_u64(0x000FFFFFFFFFFFFFULL);
+    const uint64x2_t one_exp = vdupq_n_u64(0x3FF0000000000000ULL);
+    const uint64x2_t zero_u = vdupq_n_u64(0ULL);
+    const int64x2_t bias = vdupq_n_s64(1023);
+    const uint64x2_t sub54_u = vdupq_n_u64(54ULL);
+    const float64x2_t two54 = vdupq_n_f64(18014398509481984.0); /* 2^54 */
+    const float64x2_t sqrt2 = vdupq_n_f64(1.41421356237309504880);
+    const float64x2_t half = vdupq_n_f64(0.5);
+    const float64x2_t one = vdupq_n_f64(1.0);
+    const float64x2_t ln2 = vdupq_n_f64(0.69314718055994530942);
+    const float64x2_t c3 = vdupq_n_f64(1.0 / 3.0);
+    const float64x2_t c5 = vdupq_n_f64(1.0 / 5.0);
+    const float64x2_t c7 = vdupq_n_f64(1.0 / 7.0);
+    const float64x2_t c9 = vdupq_n_f64(1.0 / 9.0);
+    const float64x2_t c11 = vdupq_n_f64(1.0 / 11.0);
+    const float64x2_t c13 = vdupq_n_f64(1.0 / 13.0);
+    const float64x2_t c15 = vdupq_n_f64(1.0 / 15.0);
+    const float64x2_t c17 = vdupq_n_f64(1.0 / 17.0);
+    const float64x2_t v_coff = vdupq_n_f64(c_off);
+    const float64x2_t v_zero = vdupq_n_f64(0.0);
+#endif
+
+    for (uint32_t r = 0; r < R; r++) {
+        uint32_t hh = runs[r].hh_id;
+        uint32_t ts = runs[r].t_start;
+        uint32_t tl = runs[r].t_len;
+        const double *restrict kp = kwh + runs[r].obs_offset;
+        double *restrict yp = y_log + runs[r].obs_offset;
+        double *restrict ryl = R_y_log + ts;
+        double *restrict ryk = R_y_kwh + ts;
+        uint32_t k = 0;
+#if defined(__aarch64__)
+        float64x2_t acc_log = vdupq_n_f64(0.0);
+        float64x2_t acc_kwh = vdupq_n_f64(0.0);
+
+        /* 4-wide dual-interleaved Estrin ln with parallel fdiv.2d & 1 combined validity branch */
+        for (; k + 3 < tl; k += 4) {
+            float64x2_t va = vld1q_f64(kp + k);
+            float64x2_t vb = vld1q_f64(kp + k + 2);
+
+            uint64x2_t bad_a = vorrq_u64(
+                vceqq_u64(vandq_u64(vreinterpretq_u64_f64(va), exp_mask), exp_mask),
+                vcltzq_f64(va)
+            );
+            uint64x2_t bad_b = vorrq_u64(
+                vceqq_u64(vandq_u64(vreinterpretq_u64_f64(vb), exp_mask), exp_mask),
+                vcltzq_f64(vb)
+            );
+            uint64x2_t bad = vorrq_u64(bad_a, bad_b);
+            if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) != 0ULL, 0)) {
+                return 7;
+            }
+
+            uint64x2_t z_ab = vaddq_u64(vceqq_f64(va, v_zero), vceqq_f64(vb, v_zero));
+            zero_cnt -= (vgetq_lane_u64(z_ab, 0) + vgetq_lane_u64(z_ab, 1));
+
+            acc_kwh = vaddq_f64(vaddq_f64(acc_kwh, va), vb);
+            vst1q_f64(ryk + k, vaddq_f64(vld1q_f64(ryk + k), va));
+            vst1q_f64(ryk + k + 2, vaddq_f64(vld1q_f64(ryk + k + 2), vb));
+
+            float64x2_t xa = vaddq_f64(va, v_coff);
+            float64x2_t xb = vaddq_f64(vb, v_coff);
+
+            uint64x2_t is_sub_a = vceqq_u64(vandq_u64(vreinterpretq_u64_f64(xa), exp_mask), zero_u);
+            uint64x2_t is_sub_b = vceqq_u64(vandq_u64(vreinterpretq_u64_f64(xb), exp_mask), zero_u);
+            float64x2_t xna = vbslq_f64(is_sub_a, vmulq_f64(xa, two54), xa);
+            float64x2_t xnb = vbslq_f64(is_sub_b, vmulq_f64(xb, two54), xb);
+            uint64x2_t xnia = vreinterpretq_u64_f64(xna);
+            uint64x2_t xnib = vreinterpretq_u64_f64(xnb);
+
+            int64x2_t ea = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xnia, 52)), bias);
+            int64x2_t eb = vsubq_s64(vreinterpretq_s64_u64(vshrq_n_u64(xnib, 52)), bias);
+            ea = vsubq_s64(ea, vreinterpretq_s64_u64(vandq_u64(is_sub_a, sub54_u)));
+            eb = vsubq_s64(eb, vreinterpretq_s64_u64(vandq_u64(is_sub_b, sub54_u)));
+            float64x2_t ma = vreinterpretq_f64_u64(vorrq_u64(vandq_u64(xnia, mant_mask), one_exp));
+            float64x2_t mb = vreinterpretq_f64_u64(vorrq_u64(vandq_u64(xnib, mant_mask), one_exp));
+
+            uint64x2_t gta = vcgtq_f64(ma, sqrt2);
+            uint64x2_t gtb = vcgtq_f64(mb, sqrt2);
+            ma = vbslq_f64(gta, vmulq_f64(ma, half), ma);
+            mb = vbslq_f64(gtb, vmulq_f64(mb, half), mb);
+            ea = vsubq_s64(ea, vreinterpretq_s64_u64(gta));
+            eb = vsubq_s64(eb, vreinterpretq_s64_u64(gtb));
+
+            float64x2_t ua = vdivq_f64(vsubq_f64(ma, one), vaddq_f64(ma, one));
+            float64x2_t ub = vdivq_f64(vsubq_f64(mb, one), vaddq_f64(mb, one));
+            float64x2_t eaf = vcvtq_f64_s64(ea);
+            float64x2_t ebf = vcvtq_f64_s64(eb);
+
+            float64x2_t u2a = vmulq_f64(ua, ua);
+            float64x2_t u4a = vmulq_f64(u2a, u2a);
+            float64x2_t u8a = vmulq_f64(u4a, u4a);
+            float64x2_t p0a = vfmaq_f64(one, c3, u2a);
+            float64x2_t p1a = vfmaq_f64(c5, c7, u2a);
+            float64x2_t p2a = vfmaq_f64(c9, c11, u2a);
+            float64x2_t p3a = vfmaq_f64(c13, c15, u2a);
+            float64x2_t q0a = vfmaq_f64(p0a, p1a, u4a);
+            float64x2_t q1a = vfmaq_f64(vfmaq_f64(p2a, p3a, u4a), c17, u8a);
+            float64x2_t yla = vfmaq_f64(vmulq_f64(vaddq_f64(ua, ua), vfmaq_f64(q0a, q1a, u8a)), eaf, ln2);
+
+            float64x2_t u2b = vmulq_f64(ub, ub);
+            float64x2_t u4b = vmulq_f64(u2b, u2b);
+            float64x2_t u8b = vmulq_f64(u4b, u4b);
+            float64x2_t p0b = vfmaq_f64(one, c3, u2b);
+            float64x2_t p1b = vfmaq_f64(c5, c7, u2b);
+            float64x2_t p2b = vfmaq_f64(c9, c11, u2b);
+            float64x2_t p3b = vfmaq_f64(c13, c15, u2b);
+            float64x2_t q0b = vfmaq_f64(p0b, p1b, u4b);
+            float64x2_t q1b = vfmaq_f64(vfmaq_f64(p2b, p3b, u4b), c17, u8b);
+            float64x2_t ylb = vfmaq_f64(vmulq_f64(vaddq_f64(ub, ub), vfmaq_f64(q0b, q1b, u8b)), ebf, ln2);
+
+            vst1q_f64(yp + k, yla);
+            vst1q_f64(yp + k + 2, ylb);
+            acc_log = vaddq_f64(vaddq_f64(acc_log, yla), ylb);
+            vst1q_f64(ryl + k, vaddq_f64(vld1q_f64(ryl + k), yla));
+            vst1q_f64(ryl + k + 2, vaddq_f64(vld1q_f64(ryl + k + 2), ylb));
+        }
+
+        if (k + 1 < tl) {
+            float64x2_t v = vld1q_f64(kp + k);
+            uint64x2_t bad = vorrq_u64(
+                vceqq_u64(vandq_u64(vreinterpretq_u64_f64(v), exp_mask), exp_mask),
+                vcltzq_f64(v)
+            );
+            if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) != 0ULL, 0)) {
+                return 7;
+            }
+            uint64x2_t isz = vceqq_f64(v, v_zero);
+            zero_cnt -= (vgetq_lane_u64(isz, 0) + vgetq_lane_u64(isz, 1));
+
+            float64x2_t yl = neon_log_f64x2(vaddq_f64(v, v_coff));
+            vst1q_f64(yp + k, yl);
+            acc_log = vaddq_f64(acc_log, yl);
+            acc_kwh = vaddq_f64(acc_kwh, v);
+            vst1q_f64(ryl + k, vaddq_f64(vld1q_f64(ryl + k), yl));
+            vst1q_f64(ryk + k, vaddq_f64(vld1q_f64(ryk + k), v));
+            k += 2;
+        }
+        double s_log = vaddvq_f64(acc_log);
+        double s_kwh = vaddvq_f64(acc_kwh);
+#else
+        double s_log = 0.0, s_kwh = 0.0;
+#endif
+        for (; k < tl; k++) {
+            double v = kp[k];
+            if (!is_finite_f64(v) || v < 0.0) {
+                return 7;
+            }
+            if (v == 0.0) zero_cnt++;
+            double yl = scalar_estrin_log(v + c_off);
+            yp[k] = yl;
+            s_log += yl;
+            s_kwh += v;
+            ryl[k] += yl;
+            ryk[k] += v;
+        }
+        S_i[(size_t)hh * 8 + 0] += s_log;
+        S_i[(size_t)hh * 8 + 1] += s_kwh;
+        total_y_log += s_log;
+        total_kwh += s_kwh;
+    }
+
+    *zero_cnt_out = zero_cnt;
+    *total_y_log_out = total_y_log;
+    *total_kwh_out = total_kwh;
+    return 0;
+}
+
+static __attribute__((noinline)) void stage3_pass2_4w(
+    uint32_t R,
+    size_t T_s,
+    const SmtrRun *restrict runs,
+    const uint8_t *restrict is_tou,
+    const uint8_t *restrict t_hod,
+    const double *restrict kwh,
+    const double *restrict y_log,
+    const double *restrict a,
+    const double *restrict b_y_soa,
+    const double *restrict Q_g,
+    double *restrict h_log_all,
+    double *restrict h_kwh_all,
+    double *restrict xx_p_all,
+    double *restrict xy_log_p_all,
+    double *restrict xy_kwh_p_all,
+    double *restrict diurnal_xx,
+    double *restrict diurnal_xy_log,
+    double *restrict diurnal_xy_kwh
+) {
+    for (uint32_t r = 0; r < R; r++) {
+        uint32_t hh = runs[r].hh_id;
+        int g = is_tou[hh];
+        uint32_t ts = runs[r].t_start;
+        uint32_t tl = runs[r].t_len;
+        const double *restrict kp = kwh + runs[r].obs_offset;
+        const double *restrict yp = y_log + runs[r].obs_offset;
+        const double *restrict ai = a + (size_t)hh * 8;
+        const double *restrict by0 = b_y_soa + 0 * T_s + ts;
+        const double *restrict by1 = b_y_soa + 1 * T_s + ts;
+        const double *restrict q0 = Q_g + (size_t)(g * 6 + 0) * T_s + ts;
+        const double *restrict q1 = Q_g + (size_t)(g * 6 + 1) * T_s + ts;
+        const double *restrict q2 = Q_g + (size_t)(g * 6 + 2) * T_s + ts;
+        const double *restrict q3 = Q_g + (size_t)(g * 6 + 3) * T_s + ts;
+        const double *restrict q4 = Q_g + (size_t)(g * 6 + 4) * T_s + ts;
+        const double *restrict q5 = Q_g + (size_t)(g * 6 + 5) * T_s + ts;
+        const uint8_t *restrict hod = t_hod + ts;
+        double *restrict hli = h_log_all + (size_t)hh * 5;
+        double *restrict hki = h_kwh_all + (size_t)hh * 5;
+        double *restrict dxx = diurnal_xx + (size_t)hh * 48;
+        double *restrict dxl = diurnal_xy_log + (size_t)hh * 48;
+        double *restrict dxk = diurnal_xy_kwh + (size_t)hh * 48;
+        uint32_t k = 0;
+
+#if defined(__aarch64__)
+        float64x2_t va0 = vdupq_n_f64(ai[0]), va1 = vdupq_n_f64(ai[1]);
+        float64x2_t va2 = vdupq_n_f64(ai[2]), va3 = vdupq_n_f64(ai[3]);
+        float64x2_t va4 = vdupq_n_f64(ai[4]), va5 = vdupq_n_f64(ai[5]);
+        float64x2_t va6 = vdupq_n_f64(ai[6]), va7 = vdupq_n_f64(ai[7]);
+
+        float64x2_t hl0 = vdupq_n_f64(0), hl1 = vdupq_n_f64(0), hl2 = vdupq_n_f64(0), hl3 = vdupq_n_f64(0), hl4 = vdupq_n_f64(0);
+        float64x2_t hk0 = vdupq_n_f64(0), hk1 = vdupq_n_f64(0), hk2 = vdupq_n_f64(0), hk3 = vdupq_n_f64(0), hk4 = vdupq_n_f64(0);
+        float64x2_t vxxp = vdupq_n_f64(0), vxylp = vdupq_n_f64(0), vxykp = vdupq_n_f64(0);
+
+        /* 4-wide paired-load Pass 2 with single 32-bit load for 4 consecutive t_hod bytes */
+        for (; k + 3 < tl; k += 4) {
+            float64x2_t ytl_a = vsubq_f64(vsubq_f64(vld1q_f64(yp + k), va0), vld1q_f64(by0 + k));
+            float64x2_t ytl_b = vsubq_f64(vsubq_f64(vld1q_f64(yp + k + 2), va0), vld1q_f64(by0 + k + 2));
+            float64x2_t ytk_a = vsubq_f64(vsubq_f64(vld1q_f64(kp + k), va1), vld1q_f64(by1 + k));
+            float64x2_t ytk_b = vsubq_f64(vsubq_f64(vld1q_f64(kp + k + 2), va1), vld1q_f64(by1 + k + 2));
+
+            float64x2_t x0a = vsubq_f64(vld1q_f64(q0 + k), va2);
+            float64x2_t x0b = vsubq_f64(vld1q_f64(q0 + k + 2), va2);
+            hl0 = vfmaq_f64(hl0, x0a, ytl_a); hl0 = vfmaq_f64(hl0, x0b, ytl_b);
+            hk0 = vfmaq_f64(hk0, x0a, ytk_a); hk0 = vfmaq_f64(hk0, x0b, ytk_b);
+
+            float64x2_t x1a = vsubq_f64(vld1q_f64(q1 + k), va3);
+            float64x2_t x1b = vsubq_f64(vld1q_f64(q1 + k + 2), va3);
+            hl1 = vfmaq_f64(hl1, x1a, ytl_a); hl1 = vfmaq_f64(hl1, x1b, ytl_b);
+            hk1 = vfmaq_f64(hk1, x1a, ytk_a); hk1 = vfmaq_f64(hk1, x1b, ytk_b);
+
+            float64x2_t x2a = vsubq_f64(vld1q_f64(q2 + k), va4);
+            float64x2_t x2b = vsubq_f64(vld1q_f64(q2 + k + 2), va4);
+            hl2 = vfmaq_f64(hl2, x2a, ytl_a); hl2 = vfmaq_f64(hl2, x2b, ytl_b);
+            hk2 = vfmaq_f64(hk2, x2a, ytk_a); hk2 = vfmaq_f64(hk2, x2b, ytk_b);
+
+            float64x2_t x3a = vsubq_f64(vld1q_f64(q3 + k), va5);
+            float64x2_t x3b = vsubq_f64(vld1q_f64(q3 + k + 2), va5);
+            hl3 = vfmaq_f64(hl3, x3a, ytl_a); hl3 = vfmaq_f64(hl3, x3b, ytl_b);
+            hk3 = vfmaq_f64(hk3, x3a, ytk_a); hk3 = vfmaq_f64(hk3, x3b, ytk_b);
+
+            float64x2_t x4a = vsubq_f64(vld1q_f64(q4 + k), va6);
+            float64x2_t x4b = vsubq_f64(vld1q_f64(q4 + k + 2), va6);
+            hl4 = vfmaq_f64(hl4, x4a, ytl_a); hl4 = vfmaq_f64(hl4, x4b, ytl_b);
+            hk4 = vfmaq_f64(hk4, x4a, ytk_a); hk4 = vfmaq_f64(hk4, x4b, ytk_b);
+
+            float64x2_t xpa = vsubq_f64(vld1q_f64(q5 + k), va7);
+            float64x2_t xpb = vsubq_f64(vld1q_f64(q5 + k + 2), va7);
+            float64x2_t px_a = vmulq_f64(xpa, xpa);
+            float64x2_t pl_a = vmulq_f64(xpa, ytl_a);
+            float64x2_t pk_a = vmulq_f64(xpa, ytk_a);
+            float64x2_t px_b = vmulq_f64(xpb, xpb);
+            float64x2_t pl_b = vmulq_f64(xpb, ytl_b);
+            float64x2_t pk_b = vmulq_f64(xpb, ytk_b);
+
+            vxxp = vaddq_f64(vaddq_f64(vxxp, px_a), px_b);
+            vxylp = vaddq_f64(vaddq_f64(vxylp, pl_a), pl_b);
+            vxykp = vaddq_f64(vaddq_f64(vxykp, pk_a), pk_b);
+
+            uint32_t h4;
+            memcpy(&h4, hod + k, sizeof(h4));
+            uint32_t h0 = h4 & 0xFFu;
+            uint32_t h1 = (h4 >> 8) & 0xFFu;
+            uint32_t h2 = (h4 >> 16) & 0xFFu;
+            uint32_t h3 = h4 >> 24;
+            dxx[h0] += vgetq_lane_f64(px_a, 0); dxl[h0] += vgetq_lane_f64(pl_a, 0); dxk[h0] += vgetq_lane_f64(pk_a, 0);
+            dxx[h1] += vgetq_lane_f64(px_a, 1); dxl[h1] += vgetq_lane_f64(pl_a, 1); dxk[h1] += vgetq_lane_f64(pk_a, 1);
+            dxx[h2] += vgetq_lane_f64(px_b, 0); dxl[h2] += vgetq_lane_f64(pl_b, 0); dxk[h2] += vgetq_lane_f64(pk_b, 0);
+            dxx[h3] += vgetq_lane_f64(px_b, 1); dxl[h3] += vgetq_lane_f64(pl_b, 1); dxk[h3] += vgetq_lane_f64(pk_b, 1);
+        }
+
+        if (k + 1 < tl) {
+            float64x2_t ytl = vsubq_f64(vsubq_f64(vld1q_f64(yp + k), va0), vld1q_f64(by0 + k));
+            float64x2_t ytk = vsubq_f64(vsubq_f64(vld1q_f64(kp + k), va1), vld1q_f64(by1 + k));
+
+            float64x2_t x0 = vsubq_f64(vld1q_f64(q0 + k), va2);
+            float64x2_t x1 = vsubq_f64(vld1q_f64(q1 + k), va3);
+            float64x2_t x2 = vsubq_f64(vld1q_f64(q2 + k), va4);
+            float64x2_t x3 = vsubq_f64(vld1q_f64(q3 + k), va5);
+            float64x2_t x4 = vsubq_f64(vld1q_f64(q4 + k), va6);
+            float64x2_t xp = vsubq_f64(vld1q_f64(q5 + k), va7);
+
+            hl0 = vfmaq_f64(hl0, x0, ytl); hl1 = vfmaq_f64(hl1, x1, ytl); hl2 = vfmaq_f64(hl2, x2, ytl);
+            hl3 = vfmaq_f64(hl3, x3, ytl); hl4 = vfmaq_f64(hl4, x4, ytl);
+            hk0 = vfmaq_f64(hk0, x0, ytk); hk1 = vfmaq_f64(hk1, x1, ytk); hk2 = vfmaq_f64(hk2, x2, ytk);
+            hk3 = vfmaq_f64(hk3, x3, ytk); hk4 = vfmaq_f64(hk4, x4, ytk);
+
+            float64x2_t px = vmulq_f64(xp, xp);
+            float64x2_t pl = vmulq_f64(xp, ytl);
+            float64x2_t pk = vmulq_f64(xp, ytk);
+            vxxp = vaddq_f64(vxxp, px);
+            vxylp = vaddq_f64(vxylp, pl);
+            vxykp = vaddq_f64(vxykp, pk);
+
+            uint8_t h0 = hod[k], h1 = hod[k + 1];
+            dxx[h0] += vgetq_lane_f64(px, 0); dxl[h0] += vgetq_lane_f64(pl, 0); dxk[h0] += vgetq_lane_f64(pk, 0);
+            dxx[h1] += vgetq_lane_f64(px, 1); dxl[h1] += vgetq_lane_f64(pl, 1); dxk[h1] += vgetq_lane_f64(pk, 1);
+            k += 2;
+        }
+        hli[0] += vaddvq_f64(hl0); hli[1] += vaddvq_f64(hl1); hli[2] += vaddvq_f64(hl2);
+        hli[3] += vaddvq_f64(hl3); hli[4] += vaddvq_f64(hl4);
+        hki[0] += vaddvq_f64(hk0); hki[1] += vaddvq_f64(hk1); hki[2] += vaddvq_f64(hk2);
+        hki[3] += vaddvq_f64(hk3); hki[4] += vaddvq_f64(hk4);
+        xx_p_all[hh] += vaddvq_f64(vxxp);
+        xy_log_p_all[hh] += vaddvq_f64(vxylp);
+        xy_kwh_p_all[hh] += vaddvq_f64(vxykp);
+#endif
+        for (; k < tl; k++) {
+            double ytl = yp[k] - ai[0] - by0[k];
+            double ytk = kp[k] - ai[1] - by1[k];
+            double x0 = q0[k] - ai[2], x1 = q1[k] - ai[3], x2 = q2[k] - ai[4];
+            double x3 = q3[k] - ai[5], x4 = q4[k] - ai[6], xp = q5[k] - ai[7];
+            hli[0] += x0 * ytl; hli[1] += x1 * ytl; hli[2] += x2 * ytl; hli[3] += x3 * ytl; hli[4] += x4 * ytl;
+            hki[0] += x0 * ytk; hki[1] += x1 * ytk; hki[2] += x2 * ytk; hki[3] += x3 * ytk; hki[4] += x4 * ytk;
+            double px = xp * xp, pl = xp * ytl, pk = xp * ytk;
+            xx_p_all[hh] += px; xy_log_p_all[hh] += pl; xy_kwh_p_all[hh] += pk;
+            uint8_t h = hod[k];
+            dxx[h] += px; dxl[h] += pl; dxk[h] += pk;
+        }
+    }
+}
 
 static int invert_5x5(const double A[25], double inv[25]) {
     double M[5][10];
@@ -527,67 +876,11 @@ int main(int argc, char **argv) {
     uint64_t zero_cnt = 0;
     double total_kwh = 0.0, total_y_log = 0.0;
 
-#if defined(__aarch64__)
-    const float64x2_t v_coff = vdupq_n_f64(c_off);
-    const float64x2_t v_zero = vdupq_n_f64(0.0);
-    const uint64x2_t v_exp_mask = vdupq_n_u64(0x7FF0000000000000ULL);
-    const uint64x2_t v_all1 = vdupq_n_u64(~0ULL);
-#endif
-
-    for (uint32_t r = 0; r < R; r++) {
-        uint32_t hh = runs[r].hh_id;
-        uint32_t ts = runs[r].t_start;
-        uint32_t tl = runs[r].t_len;
-        const double *kp = kwh + runs[r].obs_offset;
-        double *yp = y_log + runs[r].obs_offset;
-        uint32_t k = 0;
-#if defined(__aarch64__)
-        float64x2_t acc_log = vdupq_n_f64(0.0);
-        float64x2_t acc_kwh = vdupq_n_f64(0.0);
-        for (; k + 1 < tl; k += 2) {
-            float64x2_t v = vld1q_f64(kp + k);
-            uint64x2_t vi = vreinterpretq_u64_f64(v);
-            uint64x2_t bad_fin = vceqq_u64(vandq_u64(vi, v_exp_mask), v_exp_mask);
-            uint64x2_t bad_neg = veorq_u64(vcgeq_f64(v, v_zero), v_all1);
-            uint64x2_t bad = vorrq_u64(bad_fin, bad_neg);
-            if ((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) != 0) return 7;
-
-            uint64x2_t isz = vceqq_f64(v, v_zero);
-            zero_cnt += (vgetq_lane_u64(isz, 0) & 1ULL) + (vgetq_lane_u64(isz, 1) & 1ULL);
-
-            float64x2_t yl = neon_log_f64x2(vaddq_f64(v, v_coff));
-            vst1q_f64(yp + k, yl);
-            acc_log = vaddq_f64(acc_log, yl);
-            acc_kwh = vaddq_f64(acc_kwh, v);
-
-            uint32_t t = ts + k;
-            vst1q_f64(R_y_log + t, vaddq_f64(vld1q_f64(R_y_log + t), yl));
-            vst1q_f64(R_y_kwh + t, vaddq_f64(vld1q_f64(R_y_kwh + t), v));
-        }
-        double s_log = vaddvq_f64(acc_log);
-        double s_kwh = vaddvq_f64(acc_kwh);
-#else
-        double s_log = 0.0, s_kwh = 0.0;
-#endif
-        for (; k < tl; k++) {
-            double v = kp[k];
-            if (!is_finite_f64(v) || v < 0.0) {
-                close(in_fd);
-                return 7;
-            }
-            if (v == 0.0) zero_cnt++;
-            double yl = scalar_estrin_log(v + c_off);
-            yp[k] = yl;
-            s_log += yl;
-            s_kwh += v;
-            uint32_t t = ts + k;
-            R_y_log[t] += yl;
-            R_y_kwh[t] += v;
-        }
-        S_i[(size_t)hh * 8 + 0] += s_log;
-        S_i[(size_t)hh * 8 + 1] += s_kwh;
-        total_y_log += s_log;
-        total_kwh += s_kwh;
+    int p1_rc = stage1_pass1_4w(R, c_off, runs, kwh, y_log, R_y_log, R_y_kwh, S_i,
+                                &zero_cnt, &total_y_log, &total_kwh);
+    if (p1_rc != 0) {
+        (void)close(in_fd);
+        return p1_rc;
     }
     for (uint32_t t = 0; t < T; t++) {
         R_t[(size_t)t * 8 + 0] = R_y_log[t];
@@ -745,88 +1038,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* ---------------- Stage 3: Zero-Spill Streaming Pass 2 (NEON .2d) ---------------- */
-    for (uint32_t r = 0; r < R; r++) {
-        uint32_t hh = runs[r].hh_id;
-        int g = is_tou[hh];
-        uint32_t ts = runs[r].t_start;
-        uint32_t tl = runs[r].t_len;
-        const double *kp = kwh + runs[r].obs_offset;
-        const double *yp = y_log + runs[r].obs_offset;
-        const double *ai = a + (size_t)hh * 8;
-        const double *q0 = Q_g + (g * 6 + 0) * T_s;
-        const double *q1 = Q_g + (g * 6 + 1) * T_s;
-        const double *q2 = Q_g + (g * 6 + 2) * T_s;
-        const double *q3 = Q_g + (g * 6 + 3) * T_s;
-        const double *q4 = Q_g + (g * 6 + 4) * T_s;
-        const double *q5 = Q_g + (g * 6 + 5) * T_s;
-        double *hli = h_log_all + (size_t)hh * 5;
-        double *hki = h_kwh_all + (size_t)hh * 5;
-        double *dxx = diurnal_xx + (size_t)hh * 48;
-        double *dxl = diurnal_xy_log + (size_t)hh * 48;
-        double *dxk = diurnal_xy_kwh + (size_t)hh * 48;
-        uint32_t k = 0;
-
-#if defined(__aarch64__)
-        float64x2_t va0 = vdupq_n_f64(ai[0]), va1 = vdupq_n_f64(ai[1]);
-        float64x2_t va2 = vdupq_n_f64(ai[2]), va3 = vdupq_n_f64(ai[3]);
-        float64x2_t va4 = vdupq_n_f64(ai[4]), va5 = vdupq_n_f64(ai[5]);
-        float64x2_t va6 = vdupq_n_f64(ai[6]), va7 = vdupq_n_f64(ai[7]);
-
-        float64x2_t hl0 = vdupq_n_f64(0), hl1 = vdupq_n_f64(0), hl2 = vdupq_n_f64(0), hl3 = vdupq_n_f64(0), hl4 = vdupq_n_f64(0);
-        float64x2_t hk0 = vdupq_n_f64(0), hk1 = vdupq_n_f64(0), hk2 = vdupq_n_f64(0), hk3 = vdupq_n_f64(0), hk4 = vdupq_n_f64(0);
-        float64x2_t vxxp = vdupq_n_f64(0), vxylp = vdupq_n_f64(0), vxykp = vdupq_n_f64(0);
-
-        for (; k + 1 < tl; k += 2) {
-            uint32_t t = ts + k;
-            float64x2_t ytl = vsubq_f64(vsubq_f64(vld1q_f64(yp + k), va0), vld1q_f64(b_y_soa + 0 * T_s + t));
-            float64x2_t ytk = vsubq_f64(vsubq_f64(vld1q_f64(kp + k), va1), vld1q_f64(b_y_soa + 1 * T_s + t));
-
-            float64x2_t x0 = vsubq_f64(vld1q_f64(q0 + t), va2);
-            float64x2_t x1 = vsubq_f64(vld1q_f64(q1 + t), va3);
-            float64x2_t x2 = vsubq_f64(vld1q_f64(q2 + t), va4);
-            float64x2_t x3 = vsubq_f64(vld1q_f64(q3 + t), va5);
-            float64x2_t x4 = vsubq_f64(vld1q_f64(q4 + t), va6);
-            float64x2_t xp = vsubq_f64(vld1q_f64(q5 + t), va7);
-
-            hl0 = vfmaq_f64(hl0, x0, ytl); hl1 = vfmaq_f64(hl1, x1, ytl); hl2 = vfmaq_f64(hl2, x2, ytl);
-            hl3 = vfmaq_f64(hl3, x3, ytl); hl4 = vfmaq_f64(hl4, x4, ytl);
-            hk0 = vfmaq_f64(hk0, x0, ytk); hk1 = vfmaq_f64(hk1, x1, ytk); hk2 = vfmaq_f64(hk2, x2, ytk);
-            hk3 = vfmaq_f64(hk3, x3, ytk); hk4 = vfmaq_f64(hk4, x4, ytk);
-
-            float64x2_t px = vmulq_f64(xp, xp);
-            float64x2_t pl = vmulq_f64(xp, ytl);
-            float64x2_t pk = vmulq_f64(xp, ytk);
-            vxxp = vaddq_f64(vxxp, px);
-            vxylp = vaddq_f64(vxylp, pl);
-            vxykp = vaddq_f64(vxykp, pk);
-
-            uint8_t h0 = t_hod[t], h1 = t_hod[t + 1];
-            dxx[h0] += vgetq_lane_f64(px, 0); dxl[h0] += vgetq_lane_f64(pl, 0); dxk[h0] += vgetq_lane_f64(pk, 0);
-            dxx[h1] += vgetq_lane_f64(px, 1); dxl[h1] += vgetq_lane_f64(pl, 1); dxk[h1] += vgetq_lane_f64(pk, 1);
-        }
-        hli[0] += vaddvq_f64(hl0); hli[1] += vaddvq_f64(hl1); hli[2] += vaddvq_f64(hl2);
-        hli[3] += vaddvq_f64(hl3); hli[4] += vaddvq_f64(hl4);
-        hki[0] += vaddvq_f64(hk0); hki[1] += vaddvq_f64(hk1); hki[2] += vaddvq_f64(hk2);
-        hki[3] += vaddvq_f64(hk3); hki[4] += vaddvq_f64(hk4);
-        xx_p_all[hh] += vaddvq_f64(vxxp);
-        xy_log_p_all[hh] += vaddvq_f64(vxylp);
-        xy_kwh_p_all[hh] += vaddvq_f64(vxykp);
-#endif
-        for (; k < tl; k++) {
-            uint32_t t = ts + k;
-            double ytl = yp[k] - ai[0] - b_y_soa[0 * T_s + t];
-            double ytk = kp[k] - ai[1] - b_y_soa[1 * T_s + t];
-            double x0 = q0[t] - ai[2], x1 = q1[t] - ai[3], x2 = q2[t] - ai[4];
-            double x3 = q3[t] - ai[5], x4 = q4[t] - ai[6], xp = q5[t] - ai[7];
-            hli[0] += x0 * ytl; hli[1] += x1 * ytl; hli[2] += x2 * ytl; hli[3] += x3 * ytl; hli[4] += x4 * ytl;
-            hki[0] += x0 * ytk; hki[1] += x1 * ytk; hki[2] += x2 * ytk; hki[3] += x3 * ytk; hki[4] += x4 * ytk;
-            double px = xp * xp, pl = xp * ytl, pk = xp * ytk;
-            xx_p_all[hh] += px; xy_log_p_all[hh] += pl; xy_kwh_p_all[hh] += pk;
-            uint8_t h = t_hod[t];
-            dxx[h] += px; dxl[h] += pl; dxk[h] += pk;
-        }
-    }
+    /* ---------------- Stage 3: Zero-Spill Streaming Pass 2 (4-Wide NEON .2d) ---------------- */
+    stage3_pass2_4w(R, T_s, runs, is_tou, t_hod, kwh, y_log, a, b_y_soa, Q_g,
+                    h_log_all, h_kwh_all, xx_p_all, xy_log_p_all, xy_kwh_p_all,
+                    diurnal_xx, diurnal_xy_log, diurnal_xy_kwh);
 
     /* ---------------- Stage 4: OLS + Liang-Zeger CR1 Sandwich SEs ---------------- */
     double XtX[25] = {0}, XtX_inv[25] = {0};
